@@ -90,6 +90,7 @@ BACKEND_ONLY_SIGNALS = frozenset({
     "cli", "daemon", "kernel", "socket", "tcp", "udp", "indexer", "dispatcher",
     "pytest", "fastapi", "django", "flask", "sqlalchemy", "alembic", "docker",
     "kubernetes", "terraform", "ci", "pipeline", "endpoint", "endpoints",
+    "webhook", "webhooks", "retries", "backoff", "idempotent", "protobuf", "queue", "worker",
 })
 
 from taxonomy.registry import get_meta_categories, is_protected_sentry, get_protected_sentries, is_meta_skill
@@ -286,6 +287,109 @@ from taxonomy.lifecycle import (
 PHASE_CATEGORY_MAP = LIFECYCLE_PHASE_CATEGORY_MAP
 
 
+DEFAULT_SCORE_DROPOFF_RATIO = 0.48
+
+
+_EXT_CONTEXT_HINTS: Dict[str, str] = {
+    ".tsx": "frontend react ui component",
+    ".jsx": "frontend react ui component",
+    ".css": "frontend css styling tailwind",
+    ".scss": "frontend css styling",
+    ".vue": "frontend vue ui component",
+    ".svelte": "frontend svelte ui component",
+    ".html": "frontend html ui",
+    ".sol": "solidity smart contract evm",
+    ".vy": "solidity smart contract evm",
+    ".sql": "postgres sql database indexing",
+    ".prisma": "postgres sql database schema",
+    ".py": "python backend",
+    ".go": "golang go microservices",
+    ".rs": "rust systems",
+}
+
+_ERROR_CONTEXT_HINTS: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("psycopg2", "operationalerror", "deadlock", "pg_", "asyncpg", "sql"), "postgres sql database"),
+    (("typeerror", "cannot read properties", "hydration", "rendered more hooks", "useeffect"), "react frontend ui"),
+    (("nullpointerexception", "indexoutofboundsexception", "traceback", "keyerror"), "backend debugging"),
+    (("reentrancy", "revert", "evm", "solidity", "erc20", "erc721"), "solidity smart contract audit"),
+    (("oomkilled", "crashloopbackoff", "ingress", "kubectl", "pod"), "kubernetes k8s container"),
+    (("p99", "flamegraph", "memory leak", "high latency"), "performance profiling sre"),
+    (("graphql", "apollo", "dataloader"), "graphql apollo schema"),
+)
+
+
+def _extract_context_enrichment(
+    touched_files: Optional[Union[str, List[str]]] = None,
+    error_text: Optional[str] = None,
+    git_diff: Optional[str] = None,
+) -> str:
+    """Derive deterministic technical routing terms from workspace files, errors, and diffs."""
+    tokens: List[str] = []
+
+    if isinstance(touched_files, str):
+        all_paths: List[str] = [f.strip() for f in touched_files.split(",") if f.strip()]
+    else:
+        all_paths = [str(f).strip() for f in (touched_files or []) if str(f).strip()]
+    if git_diff:
+        for line in git_diff.splitlines():
+            if line.startswith(("+++ b/", "--- a/")):
+                p = line[6:].strip()
+                if p and p != "/dev/null":
+                    all_paths.append(p)
+        low_diff = git_diff.lower()
+        if "pragma solidity" in low_diff:
+            tokens.append("solidity smart contract")
+        if "select " in low_diff and " from " in low_diff:
+            tokens.append("sql postgres database")
+        if "@app." in low_diff or "fastapi" in low_diff:
+            tokens.append("fastapi python api")
+        if "useeffect" in low_diff or "usestate" in low_diff or "classname=" in low_diff:
+            tokens.append("react frontend tailwind")
+
+    for raw_path in all_paths:
+        p_str = str(raw_path).strip()
+        if not p_str:
+            continue
+        p_obj = Path(p_str)
+        low_p = p_str.lower().replace("\\", "/")
+        tokens.append(p_obj.name)
+        ext = p_obj.suffix.lower()
+        if ext in _EXT_CONTEXT_HINTS:
+            tokens.append(_EXT_CONTEXT_HINTS[ext])
+        if "dockerfile" in low_p or "docker-compose" in low_p:
+            tokens.append("docker container devops")
+        if "helm" in low_p or "k8s" in low_p or "kubernetes" in low_p or "deployment.y" in low_p:
+            tokens.append("kubernetes k8s")
+        if ".github/workflows" in low_p:
+            tokens.append("ci-cd github-actions pipeline")
+
+    if error_text:
+        err_str = str(error_text).strip()
+        if err_str:
+            tokens.append(err_str[:800])
+            low_err = err_str.lower()
+            for needles, hint in _ERROR_CONTEXT_HINTS:
+                if any(n in low_err for n in needles):
+                    tokens.append(hint)
+
+    return " ".join(tokens).strip()
+
+
+def compute_abstention_threshold(catalog_n: int, base_threshold: float = 3.0) -> float:
+    """Compute logarithmic abstention threshold scaled across tiny and large skill catalogs.
+
+    - Small catalogs (N <= 27): scales smoothly from 1.50 (N=1) up to base_threshold (3.00 at N>=8),
+      reflecting lower max Robertson-Sparck Jones IDF on tiny corpora.
+    - Larger catalogs (N > 27): scales gently as base_threshold + 0.55 * ln(N / 27) so rising
+      corpus-wide IDF values (~ln N) cannot erode abstention strictness (~3.72 at N=100,
+      ~4.99 at N=1,000, ~5.87 at N=5,000).
+    """
+    n = max(1, int(catalog_n))
+    if n <= 27:
+        return round(min(base_threshold, max(1.5, 1.0 + math.log(n))), 2)
+    return round(base_threshold + 0.55 * math.log(n / 27.0), 2)
+
+
 def compute_dynamic_budget(total_skills: int) -> int:
     """Judge Guardrail 1: Dynamic 5% Sizing Formula.
     Scales from min 3 on small/medium catalogs up to 5 on large (100+) catalogs.
@@ -338,7 +442,7 @@ class SkillResolver:
         enable_efficacy_bias: bool = True,
         enable_triad: bool = True,
         exclusive_categories: Optional[Set[str]] = None,
-        score_dropoff_ratio: float = 0.35,
+        score_dropoff_ratio: float = DEFAULT_SCORE_DROPOFF_RATIO,
         allow_sentry_override: bool = False,
         route_tier_1: bool = False,
         fingerprint: Optional[Any] = None,
@@ -480,8 +584,11 @@ class SkillResolver:
         allow_sentry_override: Optional[bool] = None,
         fingerprint: Optional[Any] = None,
         shadow_mode: bool = False,
+        touched_files: Optional[List[str]] = None,
+        error_text: Optional[str] = None,
+        git_diff: Optional[str] = None,
     ) -> ResolutionResult:
-        """Resolve a prompt to the optimal subset of specialized skills, optionally constrained by project phase and taste preferences."""
+        """Resolve a prompt to a ranked subset of specialized skills using optional workspace context and taste profiles."""
         start_time = time.perf_counter()
         effective_enable_triad = self.enable_triad if enable_triad is None else bool(enable_triad)
         effective_allow_sentry_override = (
@@ -496,9 +603,16 @@ class SkillResolver:
             elif isinstance(prefer, (list, tuple, set)):
                 direct_prefer.update(str(p).strip() for p in prefer if str(p).strip())
 
+        context_enrichment = _extract_context_enrichment(
+            touched_files=touched_files,
+            error_text=error_text,
+            git_diff=git_diff,
+        )
+        effective_prompt = f"{prompt} {context_enrichment}".strip() if context_enrichment else prompt
+
         # Step 1: Gate evaluation
         t_before_gate = time.perf_counter()
-        gate_res = self.gate.evaluate(prompt)
+        gate_res = self.gate.evaluate(effective_prompt)
         gate_io_overhead = max(0.0, (time.perf_counter() - t_before_gate) - (gate_res.latency_ms / 1000.0))
         start_time += gate_io_overhead
 
@@ -528,11 +642,12 @@ class SkillResolver:
                 config_hash=config_hash,
                 shadow_mode=shadow_mode,
                 shadow_skills=[],
+                primary_skill=None,
             )
 
-        # Step 2: Code-aware tokenization preserving technical identifiers and frameworks
-        lower_prompt = prompt.lower()
-        prompt_words, prompt_stems = tokenize_code_aware(prompt)
+        # Step 2: Code-aware tokenization preserving technical identifiers, frameworks, and context
+        lower_prompt = effective_prompt.lower()
+        prompt_words, prompt_stems = tokenize_code_aware(effective_prompt)
 
         # Domain Negative Selection: if prompt has pure backend/systems signals and zero UI/frontend signals,
         # lock out UI/frontend categories unless the user explicitly names a UI skill or in full-stack contexts.
@@ -564,6 +679,7 @@ class SkillResolver:
         has_agy_meta_signal = bool(prompt_words.intersection(AGY_META_SIGNALS))
 
         scores: Dict[str, float] = {}
+        lexical_base_scores: Dict[str, float] = {}
         skill_score_details: Dict[str, SkillScore] = {}
         category_scores: Dict[str, float] = defaultdict(float)
         taste_applied = False
@@ -582,6 +698,20 @@ class SkillResolver:
         bm25_scores, bm25_hits = self.bm25_index.score_query(
             prompt_words, prompt_stems, lower_prompt
         )
+
+        # Track whether any candidate in UI or backend domains matched lexically before synthetic taste fallbacks
+        any_ui_lexical_hit = False
+        any_backend_lexical_hit = False
+        for s_name, hits in bm25_hits.items():
+            if hits > 0 and bm25_scores.get(s_name, 0.0) > 0.0:
+                sk = self.indexer.get_skill(s_name)
+                if sk is not None:
+                    if self._get_compiled(sk).is_ui_skill:
+                        any_ui_lexical_hit = True
+                    if sk.category.startswith(("backend.", "db.", "api.")):
+                        any_backend_lexical_hit = True
+                if any_ui_lexical_hit and any_backend_lexical_hit:
+                    break
 
         taste_is_empty = (self.taste_profile is None) or self.taste_profile.is_empty()
         taste_named_skills: Set[str] = set(direct_prefer)
@@ -644,8 +774,9 @@ class SkillResolver:
 
             has_taste_entry = skill.name in taste_named_skills
             has_eff_entry = skill.name in efficacy_named_skills
+            has_real_lexical_hit = relevance_hits > 0 and score > 0.0
 
-            # Direct CLI preference or domain-aligned positive taste preference
+            # Direct CLI preference or domain-aligned positive taste preference (only if domain matched lexically)
             if direct_prefer and skill.name in direct_prefer and not (suppress_ui_categories and is_ui_skill):
                 if score < 2.0:
                     score += 2.0
@@ -653,8 +784,8 @@ class SkillResolver:
             elif relevance_hits == 0 and has_taste_entry and self.taste_profile:
                 is_backend_skill = skill.category.startswith(("backend.", "db.", "api."))
                 domain_aligned = (
-                    (is_ui_skill and has_ui_signal and not (suppress_ui_categories or soft_suppress_ui))
-                    or (is_backend_skill and has_backend_signal)
+                    (is_ui_skill and any_ui_lexical_hit and has_ui_signal and not (suppress_ui_categories or soft_suppress_ui))
+                    or (is_backend_skill and any_backend_lexical_hit and has_backend_signal)
                 )
                 if domain_aligned and self.taste_profile.get_bias(skill, direct_prefer=direct_prefer) > 0.0:
                     score += 2.0
@@ -662,6 +793,8 @@ class SkillResolver:
 
             if relevance_hits > 0:
                 base_score = score + (skill.priority / 100.0)
+                if has_real_lexical_hit:
+                    lexical_base_scores[skill.name] = round(base_score, 2)
 
                 if not has_taste_entry and not has_eff_entry:
                     final_score = max(0.0, round(base_score, 2))
@@ -774,32 +907,37 @@ class SkillResolver:
         runner_up_score = sorted_scores_desc[1] if len(sorted_scores_desc) > 1 else 0.0
         margin = round(top_score - runner_up_score, 2)
 
-        # Scale minimum confidence threshold for tiny catalogs (N < 8) where max theoretical IDF is smaller
-        catalog_n = max(1, len(all_skills))
-        effective_threshold = min(min_confidence_threshold, max(1.5, 1.0 + math.log(catalog_n)))
-        high_threshold = max(3.0, min(4.5, 2.0 + math.log(catalog_n)))
-
+        # Evaluate abstention on pure lexical base scores of active (non-avoided) candidates so
+        # taste/efficacy biases or avoided skills cannot push a zero/weak BM25 match across the gate.
+        top_lexical_base = max((lexical_base_scores.get(n, 0.0) for n in scores), default=0.0)
         has_direct_prefer = bool(direct_prefer and any(p in scores for p in direct_prefer))
-        if has_direct_prefer or top_score >= 8.0:
+        effective_signal = top_score if has_direct_prefer else top_lexical_base
+
+        # Scale minimum confidence threshold across both small (N < 8) and large (N > 27) catalogs
+        catalog_n = max(1, len(all_skills))
+        effective_threshold = compute_abstention_threshold(catalog_n, min_confidence_threshold)
+        high_threshold = round(max(effective_threshold + 1.5, min(4.5, 2.0 + math.log(catalog_n))), 2)
+
+        if has_direct_prefer or effective_signal >= 8.0:
             confidence = "high"
-            confidence_score = 1.0 if has_direct_prefer else round(min(1.0, 0.85 + (top_score / 50.0)), 2)
-        elif top_score >= high_threshold and margin >= 0.35:
+            confidence_score = 1.0 if has_direct_prefer else round(min(1.0, 0.85 + (effective_signal / 50.0)), 2)
+        elif effective_signal >= high_threshold and margin >= 0.35:
             confidence = "high"
             confidence_score = round(min(0.95, 0.75 + (margin / 10.0)), 2)
-        elif top_score >= effective_threshold:
+        elif effective_signal >= effective_threshold:
             confidence = "medium"
             confidence_score = round(0.50 + min(0.24, margin / 4.0), 2)
         else:
             confidence = "low"
-            confidence_score = round(max(0.05, top_score / 10.0), 2)
+            confidence_score = round(max(0.05, effective_signal / 10.0), 2)
 
         abstained = False
         abstention_reason = None
 
-        # Abstain if confidence is low and not explicitly allowed/forced
+        # Abstain if lexical confidence is low and not explicitly allowed/forced
         if confidence == "low" and not allow_low_confidence and not force_route:
             abstained = True
-            abstention_reason = f"low_confidence (top_score {top_score:.2f} < {effective_threshold:.1f})"
+            abstention_reason = f"low_confidence (lexical_base {effective_signal:.2f} < {effective_threshold:.2f})"
             scores = {}
 
         # Candidate pruning: score dropoff margin (ISS-05)
@@ -1179,6 +1317,11 @@ class SkillResolver:
                     locked_categories.add(cand.category)
 
         # Final topological sort pass: guarantees prerequisites ALWAYS precede dependents in output
+        resolved_primary_skill = (
+            primary_lead_skill.name
+            if primary_lead_skill is not None
+            else (selected_skills[0].name if selected_skills else None)
+        )
         selected_skills = self.skill_dag.topological_sort(selected_skills)
         selected_names = [s.name for s in selected_skills]
         total_elapsed = (time.perf_counter() - start_time) * 1000
@@ -1274,6 +1417,7 @@ class SkillResolver:
             config_hash=config_hash,
             shadow_mode=shadow_mode,
             shadow_skills=shadow_skills,
+            primary_skill=resolved_primary_skill,
         )
 
     def redispatch_on_observation(

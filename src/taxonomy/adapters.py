@@ -168,6 +168,7 @@ class ClaudeCodeAdapter(BaseAgentAdapter):
                 "confidence": result.confidence,
                 "confidence_score": round(result.confidence_score, 2),
                 "margin": round(result.margin, 2),
+                "primary_skill": result.primary_skill,
                 "selected_skills": selected_names,
                 "shadow_mode": result.shadow_mode,
                 "shadow_skills": shadow_names,

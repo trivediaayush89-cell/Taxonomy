@@ -32,6 +32,9 @@ class BenchmarkResult:
         latency_avg_ms: float,
         baseline_comparison: Dict[str, Any],
         query_details: List[Dict[str, Any]],
+        strict_recall_at_k: float = 0.0,
+        strict_top1_accuracy: float = 0.0,
+        strict_mrr: float = 0.0,
     ):
         self.total_prompts = total_prompts
         self.gate_accuracy = gate_accuracy
@@ -41,6 +44,9 @@ class BenchmarkResult:
         self.strict_precision_at_k = strict_precision_at_k
         self.recall_at_k = recall_at_k
         self.mrr = mrr
+        self.strict_recall_at_k = strict_recall_at_k
+        self.strict_top1_accuracy = strict_top1_accuracy
+        self.strict_mrr = strict_mrr
         self.over_dispatch_rate = over_dispatch_rate
         self.token_savings_pct_vs_naive = token_savings_pct_vs_naive
         self.token_savings_pct_vs_progressive = token_savings_pct_vs_progressive
@@ -61,7 +67,10 @@ class BenchmarkResult:
                 "precision_at_k": round(self.precision_at_k, 4),
                 "strict_precision_at_k": round(self.strict_precision_at_k, 4),
                 "recall_at_k": round(self.recall_at_k, 4),
+                "strict_recall_at_k": round(self.strict_recall_at_k, 4),
                 "mrr": round(self.mrr, 4),
+                "strict_mrr": round(self.strict_mrr, 4),
+                "strict_top1_accuracy": round(self.strict_top1_accuracy, 4),
                 "over_dispatch_rate": round(self.over_dispatch_rate, 4),
                 "token_savings_pct_vs_naive": round(self.token_savings_pct_vs_naive, 2),
                 "token_savings_pct_vs_progressive": round(self.token_savings_pct_vs_progressive, 2),
@@ -88,8 +97,11 @@ class BenchmarkResult:
         print(f"  False Trigger Rate (Casual) : {self.false_trigger_rate * 100:>6.2f}%")
         print(f"  Precision@K (Lenient)       : {self.precision_at_k * 100:>6.2f}%")
         print(f"  Precision@K (Strict)        : {self.strict_precision_at_k * 100:>6.2f}%")
-        print(f"  Recall@K                    : {self.recall_at_k * 100:>6.2f}%")
+        print(f"  Recall@K (Lenient)          : {self.recall_at_k * 100:>6.2f}%")
+        print(f"  Recall@K (Strict)           : {self.strict_recall_at_k * 100:>6.2f}%")
+        print(f"  Top-1 Accuracy (Strict)     : {self.strict_top1_accuracy * 100:>6.2f}%")
         print(f"  Mean Reciprocal Rank (MRR)  : {self.mrr:>6.4f}")
+        print(f"  Strict MRR (In-Pod)         : {self.strict_mrr:>6.4f}")
         print(f"  Over-Dispatch Rate          : {self.over_dispatch_rate * 100:>6.2f}%")
         print("-" * 65)
         print("TOKEN ECONOMICS & CONTEXT SAVINGS:")
@@ -167,7 +179,10 @@ class BenchmarkRunner:
         precision_sum = 0.0
         strict_precision_sum = 0.0
         recall_sum = 0.0
+        strict_recall_sum = 0.0
+        strict_top1_hits = 0
         mrr_sum = 0.0
+        strict_mrr_sum = 0.0
         mrr_count = 0
         over_dispatch_count = 0
 
@@ -255,6 +270,17 @@ class BenchmarkRunner:
                             captured = len(selected_set & valid_targets)
                             r = min(1.0, captured / len(expected_skills))
                             recall_sum += r
+                            strict_captured = len(selected_set & expected_skills)
+                            strict_recall_sum += min(1.0, strict_captured / len(expected_skills))
+
+                            primary_cand = res.primary_skill or selected_names[0]
+                            if primary_cand in expected_skills:
+                                strict_top1_hits += 1
+                            ordered_pod = [primary_cand] + [s for s in selected_names if s != primary_cand]
+                            for idx_pod, cand_pod in enumerate(ordered_pod, start=1):
+                                if cand_pod in expected_skills:
+                                    strict_mrr_sum += 1.0 / idx_pod
+                                    break
 
                         # Over-dispatch: selected more skills than valid targets matched (extraneous skills dispatched)
                         if any(s not in valid_targets for s in selected_names) and len(selected_names) > len(expected_skills):
@@ -306,7 +332,10 @@ class BenchmarkRunner:
         avg_precision = precision_sum / routed_queries if routed_queries > 0 else 0.0
         avg_strict_precision = strict_precision_sum / routed_queries if routed_queries > 0 else 0.0
         avg_recall = recall_sum / total_expected_gated if total_expected_gated > 0 else 0.0
+        avg_strict_recall = strict_recall_sum / mrr_count if mrr_count > 0 else 0.0
+        strict_top1_accuracy = strict_top1_hits / mrr_count if mrr_count > 0 else 0.0
         avg_mrr = mrr_sum / mrr_count if mrr_count > 0 else 0.0
+        avg_strict_mrr = strict_mrr_sum / mrr_count if mrr_count > 0 else 0.0
         over_dispatch_rate = (
             over_dispatch_count / routed_queries if routed_queries > 0 else 0.0
         )
@@ -345,6 +374,9 @@ class BenchmarkRunner:
             strict_precision_at_k=avg_strict_precision,
             recall_at_k=avg_recall,
             mrr=avg_mrr,
+            strict_recall_at_k=avg_strict_recall,
+            strict_top1_accuracy=strict_top1_accuracy,
+            strict_mrr=avg_strict_mrr,
             over_dispatch_rate=over_dispatch_rate,
             token_savings_pct_vs_naive=savings_vs_naive,
             token_savings_pct_vs_progressive=savings_vs_progressive,

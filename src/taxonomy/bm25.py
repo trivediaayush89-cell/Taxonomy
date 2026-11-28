@@ -40,6 +40,11 @@ GENERIC_NAME_PARTS = frozenset({
     "skill", "skills", "find", "creator", "best", "practices", "pro", "max",
     "ui", "ux", "guide", "development", "director", "independent", "eng",
     "settings", "agent", "tool", "tools", "helper", "util", "utils",
+    "developer", "engineer", "architect", "ops", "optimizer", "scanner",
+    "auditor", "mentor", "pipelines", "microservices", "data", "native",
+    "system", "systems", "backend", "mobile", "analytics", "manager",
+    "specialist", "expert", "builder", "runner", "checker", "linter",
+    "reviewer", "writer",
 })
 
 
@@ -136,18 +141,24 @@ class BM25Index:
         sum_len_desc = 0
 
         for skill in active_skills:
-            # 1. Name tokens
+            # 1. Name tokens (skip generic role nouns on multi-word names when distinctive parts exist)
             name_lower = skill.name.lower()
             name_spaced = name_lower.replace("-", " ")
             raw_parts = [
                 p for p in name_lower.split("-")
                 if len(p) >= 3 and p not in STOP_WORDS
             ]
-            name_raw_parts = [normalize_stem(p) for p in raw_parts]
             distinctive_name_parts = {
                 p for p in raw_parts
                 if p not in GENERIC_NAME_PARTS and normalize_stem(p) not in GENERIC_NAME_PARTS
             }
+            if len(raw_parts) > 1 and distinctive_name_parts:
+                name_raw_parts = [
+                    normalize_stem(p) for p in raw_parts
+                    if p not in GENERIC_NAME_PARTS and normalize_stem(p) not in GENERIC_NAME_PARTS
+                ]
+            else:
+                name_raw_parts = [normalize_stem(p) for p in raw_parts]
 
             tf_name: Dict[str, int] = defaultdict(int)
             for p in name_raw_parts:
@@ -360,14 +371,6 @@ class BM25Index:
         for skill_name in exact_matched_skills:
             scores[skill_name] += p.exact_name_boost
             hits[skill_name] += 2
-
-        for w in prompt_words:
-            part_skills = self.name_part_postings.get(w)
-            if part_skills:
-                for skill_name in part_skills:
-                    if skill_name not in exact_matched_skills:
-                        scores[skill_name] += 2.5
-                        hits[skill_name] += 1
 
         for stem in prompt_stems:
             comp_list = self.compound_tag_postings.get(stem)

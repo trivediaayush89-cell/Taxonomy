@@ -68,6 +68,9 @@ def cmd_resolve(args):
     record = getattr(args, "record", False)
     triad = not getattr(args, "no_triad", False)
     shadow = getattr(args, "shadow", False)
+    raw_files = getattr(args, "files", None)
+    touched_files = [f.strip() for f in raw_files.split(",") if f.strip()] if raw_files else None
+    error_text = getattr(args, "error", None)
     result = resolver.resolve(
         args.prompt,
         force_route=args.force,
@@ -76,6 +79,8 @@ def cmd_resolve(args):
         record_attribution=record,
         enable_triad=triad,
         shadow_mode=shadow,
+        touched_files=touched_files,
+        error_text=error_text,
     )
 
     print("\n=== RESOLVER SELECTION ===")
@@ -132,7 +137,18 @@ def cmd_explain(args):
     phase = getattr(args, "phase", None)
     prefer = getattr(args, "prefer", None)
     triad = not getattr(args, "no_triad", False)
-    result = resolver.resolve(args.prompt, force_route=args.force, phase=phase, prefer=prefer, enable_triad=triad)
+    raw_files = getattr(args, "files", None)
+    touched_files = [f.strip() for f in raw_files.split(",") if f.strip()] if raw_files else None
+    error_text = getattr(args, "error", None)
+    result = resolver.resolve(
+        args.prompt,
+        force_route=args.force,
+        phase=phase,
+        prefer=prefer,
+        enable_triad=triad,
+        touched_files=touched_files,
+        error_text=error_text,
+    )
 
     print("\n=== TAXONOMY GATE EVALUATION ===")
     print(f"Prompt: \"{args.prompt}\"")
@@ -1770,6 +1786,9 @@ def cmd_hook(args):
     shadow = getattr(args, "shadow", False)
     workspace = getattr(args, "workspace", None)
     skills_roots = [args.skills_dir] if getattr(args, "skills_dir", None) else None
+    raw_files = getattr(args, "files", None)
+    touched_files = [f.strip() for f in raw_files.split(",") if f.strip()] if raw_files else None
+    error_text = getattr(args, "error", None)
 
     result = dispatch_prompt(
         prompt=prompt,
@@ -1780,6 +1799,8 @@ def cmd_hook(args):
         prefer=prefer,
         workspace_root=workspace,
         shadow_mode=shadow,
+        touched_files=touched_files,
+        error_text=error_text,
     )
 
     # Gather runner-up fallback candidates for Level-2 progressive disclosure, ordered by relevance score first
@@ -1847,6 +1868,8 @@ def main():
     p_resolve.add_argument("--force", action="store_true", help="Force resolution even if gate bypassed")
     p_resolve.add_argument("--no-triad", action="store_true", help="Disable complementary triad pod expansion (only match directly relevant skills)")
     p_resolve.add_argument("--shadow", action="store_true", help="Run in shadow mode (simulate and log without activating skills)")
+    p_resolve.add_argument("--files", type=str, default=None, help="Comma-separated touched file paths for context enrichment")
+    p_resolve.add_argument("--error", type=str, default=None, help="Error message or traceback for context enrichment")
     p_resolve.set_defaults(func=cmd_resolve)
 
     # explain
@@ -1858,6 +1881,8 @@ def main():
     p_explain.add_argument("--prefer", type=str, default=None, help="Explicit skill preference override")
     p_explain.add_argument("--force", action="store_true", help="Force resolution even if gate bypassed")
     p_explain.add_argument("--no-triad", action="store_true", help="Disable complementary triad pod expansion")
+    p_explain.add_argument("--files", type=str, default=None, help="Comma-separated touched file paths for context enrichment")
+    p_explain.add_argument("--error", type=str, default=None, help="Error message or traceback for context enrichment")
     p_explain.set_defaults(func=cmd_explain)
 
     # taste
@@ -1943,6 +1968,8 @@ def main():
     p_hook.add_argument("--max-skills", type=int, default=None, help="Max skills to dispatch")
     p_hook.add_argument("--skills-dir", type=str, default=None, help="Path to skills directory")
     p_hook.add_argument("--workspace", type=str, default=None, help="Path to workspace root")
+    p_hook.add_argument("--files", type=str, default=None, help="Comma-separated touched file paths for context enrichment")
+    p_hook.add_argument("--error", type=str, default=None, help="Error message or traceback for context enrichment")
     p_hook.add_argument("--json", action="store_true", help="Output raw JSON format")
     p_hook.set_defaults(func=cmd_hook)
 

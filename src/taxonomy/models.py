@@ -136,6 +136,7 @@ class ResolutionResult:
     config_hash: Optional[str] = None  # Deterministic 16-hex digest of active routing config
     shadow_mode: bool = False  # Non-disruptive evaluation mode
     shadow_skills: List[SkillMetadata] = field(default_factory=list)  # Predicted skills in shadow mode
+    primary_skill: Optional[str] = None  # Highest-ranked primary lead skill pre-DAG reordering
 
     def to_dict(self) -> dict:
         return {
@@ -155,6 +156,7 @@ class ResolutionResult:
             "config_hash": self.config_hash,
             "shadow_mode": self.shadow_mode,
             "shadow_skills": [s.to_dict() for s in self.shadow_skills],
+            "primary_skill": self.primary_skill,
         }
 
 

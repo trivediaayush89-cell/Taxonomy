@@ -44,6 +44,9 @@ def dispatch_prompt(
     record_attribution: bool = False,
     enable_triad: Optional[bool] = None,
     shadow_mode: bool = False,
+    touched_files: Optional[List[str]] = None,
+    error_text: Optional[str] = None,
+    git_diff: Optional[str] = None,
 ) -> ResolutionResult:
     """Fail-open in-process library call to route user prompt to matching skills.
 
@@ -92,6 +95,9 @@ def dispatch_prompt(
             record_attribution=record_attribution,
             enable_triad=enable_triad,
             shadow_mode=shadow_mode,
+            touched_files=touched_files,
+            error_text=error_text,
+            git_diff=git_diff,
         )
 
         # Persistent usage tracking for dispatched skills

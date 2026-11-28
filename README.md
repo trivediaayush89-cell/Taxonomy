@@ -9,7 +9,7 @@ Designed to manage **100+ to 5,000+ skills** without context window bloat, LLM r
 ## Key Highlights
 
 - **Sub-Millisecond Gate ($< 0.05\text{ ms}$)**: Evaluates prompts in pure Python regex and word boundaries to bypass casual chat, greetings, and single-line typo fixes without touching an LLM.
-- **Zero LLM Routing Tokens**: Deterministic routing consumes 0 LLM tokens (\$0.00). Including selected Level-3 bodies plus up to 3 Level-2 runner-up recovery cards, live benchmarks show **72.27% token savings vs. Progressive Discovery** across the 163-prompt dataset (**63.49%** on routed-only prompts) and **93.26% vs. Naive full-catalog injection**.
+- **Zero LLM Routing Tokens**: Deterministic routing consumes 0 LLM tokens (\$0.00). Including selected Level-3 bodies plus up to 3 Level-2 runner-up recovery cards, live benchmarks show **72.49% token savings vs. Progressive Discovery** across the 163-prompt dataset (**63.75%** on routed-only prompts) and **93.24% vs. Naive full-catalog injection**.
 - **Zero Drift (Single Source of Truth)**: Auto-indexes category, tags, requirements, and conflict metadata directly from `SKILL.md` YAML frontmatter. No hand-maintained JSON registries to fall out of sync.
 - **$O(1)$ In-Memory Cache with Composite Manifest Invalidation**: Fast disk scans check file modification times before reading, with composite manifest tokens detecting edits inside monorepo packages.
 - **Genuine BM25F Scoring & Code-Aware Tokenization**: Field-weighted Robertson-Spärck Jones IDF, length normalization, term frequency saturation, generic role noun suppression, technical stem protection (`postgres`, `kubernetes`, `solidity`), optional workspace context enrichment (`--files`, `--error`, `git_diff`), and catalog-scaled abstention thresholds.
@@ -257,11 +257,11 @@ Evaluated hermetically across **163 author-constructed labeled prompts** (**113*
 | **Precision@K (Lenient)** | **81.71%** | $\ge 70.0\%$ | **PASS (Includes Acceptable Fallbacks)** |
 | **Recall@K (Lenient)** | **100.00%** | $\ge 85.0\%$ | **PASS (Includes Acceptable Fallbacks)** |
 | **Mean Reciprocal Rank (Lenient MRR)** | **0.9543** | $\ge 0.85$ | **PASS** |
-| **Net Token Savings vs. Progressive (All Prompts)** | **72.27%** | $\ge 65.0\%$ | **PASS (144,270 vs. 520,248 tokens)** |
-| **Net Token Savings vs. Progressive (Routed Only)** | **63.49%** | Informational | **Includes 112,585 body + 31,685 Level-2 tokens** |
-| **Net Token Savings vs. Naive All-Skills** | **93.26%** | $\ge 85.0\%$ | **PASS (144,270 vs. 2,139,375 tokens)** |
+| **Net Token Savings vs. Progressive (All Prompts)** | **72.49%** | $\ge 65.0\%$ | **PASS (144,664 vs. 525,790 tokens)** |
+| **Net Token Savings vs. Progressive (Routed Only)** | **63.75%** | Informational | **Includes 112,585 body + 32,079 Level-2 tokens** |
+| **Net Token Savings vs. Naive All-Skills** | **93.24%** | $\ge 85.0\%$ | **PASS (144,664 vs. 2,139,375 tokens)** |
 
-- *Progressive Discovery Baseline Reference*: Summary headers across the 27-skill catalog average **92.6 tokens per card**, achieving **75.68%** savings vs. Naive full-catalog injection on its own.
+- *Progressive Discovery Baseline Reference*: Summary headers across the 27-skill catalog average **93.9 tokens per card**, achieving **75.42%** savings vs. Naive full-catalog injection on its own.
 - *Near-Duplicate Stress Suite* ([near_duplicate_dataset.json](benchmarks/near_duplicate_dataset.json) across 12 overlapping skills in 6 sibling pairs): **94.44% Strict Top-1 Accuracy**, **100.00% Strict Precision@K**, **94.44% Strict Recall@K**, **0.00% Over-Dispatch Rate**, **0.00% False Trigger Rate**, **5.56% False Bypass Rate** (`95.83%` Gate Accuracy).
 - *Abstention & Threshold Defaults*: Default `min_confidence_threshold = 3.00` at $N=8..27$, scaling logarithmically to `3.72` at $N=100$, `4.99` at $N=1,000$, and `5.87` at $N=5,000$ via `compute_abstention_threshold()`.
 

@@ -35,7 +35,7 @@ def infer_trust_level(resolved_file: Path, skills_root: Optional[Path] = None) -
         return "builtin"
     if ".taxonomy" in parts or ".agents" in parts:
         return "workspace"
-    if ".gemini" in parts or "skills" in parts:
+    if (".gemini" in parts and "scratch" not in parts) or "skills" in parts:
         return "user"
     return "community"
 

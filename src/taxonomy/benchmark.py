@@ -131,10 +131,10 @@ class BenchmarkResult:
 
 
 def estimate_tokens(text: str) -> int:
-    """Fast deterministic token approximation (~4 chars per token)."""
+    """Fast deterministic token approximation (~4 chars per token, normalized to LF)."""
     if not text:
         return 0
-    return max(1, len(text) // 4)
+    return max(1, len(text.replace("\r\n", "\n")) // 4)
 
 
 class BenchmarkRunner:

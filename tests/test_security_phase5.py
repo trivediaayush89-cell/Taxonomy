@@ -170,7 +170,7 @@ def test_iss23_workbench_request_body_size_capping():
         req = urllib.request.Request(
             f"{base_url}/api/resolve",
             data=oversized_body,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Origin": base_url},
             method="POST"
         )
         with pytest.raises(urllib.error.HTTPError) as exc_info:
@@ -213,7 +213,7 @@ def test_iss24_file_read_oracle_blocked_over_http_api(tmp_path, monkeypatch):
         attack_req = urllib.request.Request(
             f"{base_url}/api/taste/import",
             data=json.dumps({"source": str(secret_file), "scope": "workspace"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Origin": base_url},
             method="POST"
         )
         with pytest.raises(urllib.error.HTTPError) as exc_info:
@@ -229,7 +229,7 @@ def test_iss24_file_read_oracle_blocked_over_http_api(tmp_path, monkeypatch):
                 "content": json.dumps({"version": 1, "preferred_skills": {"frontend.visual": "impeccable"}}),
                 "scope": "workspace"
             }).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Origin": base_url},
             method="POST"
         )
         with urllib.request.urlopen(valid_req) as resp:
@@ -394,8 +394,8 @@ def test_iss26_malicious_skill_names_blocked():
 
 def test_iss26_skill_provenance_and_trust_levels(tmp_path):
     """Verify trust_level, provenance, supported_agents, and permissions parsing."""
-    skill_dir = tmp_path / "provenance-skill"
-    skill_dir.mkdir()
+    skill_dir = tmp_path / "builtin" / "provenance-skill"
+    skill_dir.mkdir(parents=True)
     skill_file = skill_dir / "SKILL.md"
 
     skill_content = """---

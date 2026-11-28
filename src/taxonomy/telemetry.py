@@ -1,5 +1,6 @@
 """SRE Telemetry, latency tracking, and persistent structured metric aggregation."""
 
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -9,7 +10,9 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional
+
+from taxonomy.locking import atomic_replace_with_retry, cross_process_lock
 
 DEFAULT_TELEMETRY_PATH = Path(
     os.getenv("TAXONOMY_TELEMETRY_PATH", "~/.gemini/antigravity/taxonomy_telemetry.json")
@@ -112,7 +115,7 @@ class TelemetryCollector:
                 f"{self.log_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
             )
             tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-            os.replace(tmp_path, self.log_path)
+            atomic_replace_with_retry(tmp_path, self.log_path)
         except Exception:
             try:
                 if "tmp_path" in locals() and tmp_path.exists():
@@ -120,8 +123,20 @@ class TelemetryCollector:
             except Exception:
                 pass
 
+    @contextmanager
+    def _locked_mutation(self) -> Iterator[None]:
+        """Serialize persistent telemetry read-modify-write across OS processes."""
+        if self.persist:
+            with cross_process_lock(self.log_path):
+                with self._lock:
+                    self._load()
+                    yield
+        else:
+            with self._lock:
+                yield
+
     def record_gate(self, tier: int, should_route: bool, latency_ms: float, reason: str) -> None:
-        with self._lock:
+        with self._locked_mutation():
             self._gate_latencies.append(latency_ms)
             if len(self._gate_latencies) > self.max_history:
                 self._gate_latencies.pop(0)
@@ -149,7 +164,7 @@ class TelemetryCollector:
         taste_applied: bool = False,
         profile_source: Optional[str] = None,
     ) -> None:
-        with self._lock:
+        with self._locked_mutation():
             self._resolve_latencies.append(latency_ms)
             if len(self._resolve_latencies) > self.max_history:
                 self._resolve_latencies.pop(0)
@@ -173,7 +188,7 @@ class TelemetryCollector:
         latency_ms: float,
     ) -> None:
         """Record a shadow evaluation prediction without disrupting the live agent."""
-        with self._lock:
+        with self._locked_mutation():
             self._shadow_predictions += 1
             self._resolve_latencies.append(latency_ms)
             if len(self._resolve_latencies) > self.max_history:
@@ -195,7 +210,7 @@ class TelemetryCollector:
         notes: str = "",
     ) -> None:
         """Record a developer override where actual selected skills differed from dispatcher prediction."""
-        with self._lock:
+        with self._locked_mutation():
             self._user_overrides += 1
             override_record = {
                 "timestamp": time.time(),
@@ -213,13 +228,13 @@ class TelemetryCollector:
 
     def record_cache_hit(self) -> None:
         """Record an in-memory cache hit."""
-        with self._lock:
+        with self._locked_mutation():
             self._cache_hits += 1
             self._save()
 
     def reset(self) -> None:
         """Reset all in-memory and persisted telemetry metrics."""
-        with self._lock:
+        def _clear_all() -> None:
             self._gate_latencies.clear()
             self._resolve_latencies.clear()
             self._events.clear()
@@ -235,6 +250,14 @@ class TelemetryCollector:
                     self.log_path.unlink()
                 except Exception:
                     pass
+
+        if self.persist:
+            with cross_process_lock(self.log_path):
+                with self._lock:
+                    _clear_all()
+        else:
+            with self._lock:
+                _clear_all()
 
     def _record_event(self, event_type: str, data: Dict[str, object]) -> None:
         ev = TelemetryEvent(timestamp=time.time(), event_type=event_type, data=data)

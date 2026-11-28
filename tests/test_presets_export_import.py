@@ -286,7 +286,7 @@ def test_workbench_presets_and_export_import_api(tmp_path, monkeypatch):
         apply_req = urllib.request.Request(
             f"{base_url}/api/presets/apply",
             data=json.dumps({"name": "solidity-auditor", "scope": "workspace"}).encode("utf-8"),
-            headers={"Content-Type": "application/json"}
+            headers={"Content-Type": "application/json", "Origin": base_url}
         )
         with urllib.request.urlopen(apply_req) as resp:
             assert resp.status == 200
@@ -313,7 +313,7 @@ def test_workbench_presets_and_export_import_api(tmp_path, monkeypatch):
         import_req = urllib.request.Request(
             f"{base_url}/api/taste/import",
             data=json.dumps({"content": json.dumps(custom_import), "scope": "workspace", "force": True}).encode("utf-8"),
-            headers={"Content-Type": "application/json"}
+            headers={"Content-Type": "application/json", "Origin": base_url}
         )
         with urllib.request.urlopen(import_req) as resp:
             assert resp.status == 200

@@ -5,9 +5,14 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 import urllib.parse
+import uuid
 import yaml
+
+from taxonomy.locking import atomic_replace_with_retry, cross_process_lock
 
 # Hard security limits to prevent DoS, resource exhaustion, and memory bombs
 MAX_SKILL_FILE_BYTES = 1024 * 1024       # 1 MB max for SKILL.md
@@ -216,13 +221,19 @@ def validate_loopback_host(host_header: Optional[str]) -> bool:
     return False
 
 
-def validate_loopback_origin(origin_header: Optional[str]) -> bool:
-    """Validate that the HTTP Origin header originates strictly from local loopback."""
-    if not origin_header:
-        # If no origin header is provided (CLI or direct curl), origin is not untrusted cross-origin
-        return True
+def validate_loopback_origin(origin_header: Optional[str], require_origin: bool = False) -> bool:
+    """Validate that the HTTP Origin header originates strictly from local loopback.
+
+    When require_origin=True (state-changing POST endpoints), a missing or empty
+    Origin header is rejected to close cross-site / null-origin loopholes.
+    """
+    if origin_header is None:
+        return not require_origin
+    clean = origin_header.strip()
+    if not clean:
+        return False
     try:
-        parsed = urllib.parse.urlparse(origin_header.strip())
+        parsed = urllib.parse.urlparse(clean)
         if parsed.scheme not in ("http", "https"):
             return False
         if parsed.username or parsed.password or parsed.query or parsed.fragment:
@@ -546,3 +557,165 @@ def validate_workspace_taste_safety(
 
     is_safe = not any(f.severity in ("CRITICAL", "HIGH") for f in findings)
     return is_safe, findings
+
+
+def get_default_approvals_path() -> Path:
+    """Return path to persisted SHA-256 skill hash approvals store."""
+    env_val = os.getenv("TAXONOMY_APPROVALS_PATH")
+    if env_val and env_val.strip():
+        return Path(env_val.strip()).expanduser()
+    return Path("~/.gemini/antigravity/taxonomy_approved_skills.json").expanduser()
+
+
+DEFAULT_APPROVALS_PATH = get_default_approvals_path()
+
+
+class SkillApprovalStore:
+    """Content-hash pinned approval registry for third-party and repo-local skills.
+
+    Approving a skill pins its current SHA-256 content_hash. Any subsequent
+    modification to SKILL.md changes status from 'approved' to 'modified',
+    failing closed until explicitly re-approved.
+    """
+
+    def __init__(self, store_path: Optional[Path | str] = None):
+        self.store_path = (
+            Path(store_path).expanduser().resolve(strict=False)
+            if store_path is not None
+            else get_default_approvals_path().resolve(strict=False)
+        )
+        self._lock = threading.RLock()
+        self._cached_sig: Optional[Tuple[int, int]] = None
+        self._approvals: Dict[str, Dict[str, Any]] = {}
+        self._load()
+
+    def _load(self) -> None:
+        with self._lock:
+            if not self.store_path.is_file():
+                self._cached_sig = None
+                self._approvals = {}
+                return
+            try:
+                st = self.store_path.stat()
+                sig = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size)
+                raw = self.store_path.read_text(encoding="utf-8")
+                data = json.loads(raw)
+                approvals = data.get("approvals", {}) if isinstance(data, dict) else {}
+                self._approvals = dict(approvals) if isinstance(approvals, dict) else {}
+                self._cached_sig = sig
+            except Exception:
+                self._approvals = {}
+
+    def _refresh_if_changed(self) -> None:
+        with self._lock:
+            if not self.store_path.is_file():
+                self._cached_sig = None
+                self._approvals = {}
+                return
+            try:
+                st = self.store_path.stat()
+                sig = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size)
+                if sig != self._cached_sig:
+                    self._load()
+            except Exception:
+                pass
+
+    def _save(self) -> None:
+        with self._lock:
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "last_updated": round(time.time(), 3),
+                "approvals": self._approvals,
+            }
+            tmp_path = self.store_path.with_name(
+                f"{self.store_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
+            )
+            try:
+                tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+                atomic_replace_with_retry(tmp_path, self.store_path)
+                if self.store_path.is_file():
+                    st = self.store_path.stat()
+                    self._cached_sig = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)), st.st_size)
+            except Exception:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except Exception:
+                        pass
+                raise
+
+    def approve_hash(
+        self,
+        skill_name: str,
+        content_hash: str,
+        trust_level: str = "community",
+        path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Pin an explicit content_hash as user-approved for skill_name."""
+        clean_name = str(skill_name).strip()
+        clean_hash = str(content_hash).strip()
+        if not clean_name or ".." in clean_name or "/" in clean_name or "\\" in clean_name or ILLEGAL_NAME_CHARS_REGEX.search(clean_name):
+            raise SecurityValidationError(f"Invalid skill name '{skill_name}' for approval store")
+        if not clean_hash:
+            raise SecurityValidationError(f"Cannot approve skill '{skill_name}' without a non-empty content_hash")
+
+        record = {
+            "content_hash": clean_hash,
+            "trust_level": str(trust_level or "community"),
+            "path": str(path) if path else None,
+            "approved_at": round(time.time(), 3),
+        }
+        with cross_process_lock(self.store_path):
+            with self._lock:
+                self._load()
+                self._approvals[clean_name] = record
+                self._save()
+                return dict(record)
+
+    def approve(self, skill: Any) -> Dict[str, Any]:
+        """Pin a SkillMetadata instance's current SHA-256 content_hash as approved."""
+        return self.approve_hash(
+            skill_name=getattr(skill, "name", ""),
+            content_hash=getattr(skill, "content_hash", ""),
+            trust_level=getattr(skill, "trust_level", "community"),
+            path=str(getattr(skill, "path", "")) if getattr(skill, "path", None) else None,
+        )
+
+    def revoke(self, skill_name: str) -> bool:
+        """Remove a skill approval entry from the store."""
+        clean_name = str(skill_name).strip()
+        with cross_process_lock(self.store_path):
+            with self._lock:
+                self._load()
+                if clean_name not in self._approvals:
+                    return False
+                del self._approvals[clean_name]
+                self._save()
+                return True
+
+    def status(self, skill: Any, refresh: bool = True) -> str:
+        """Return 'approved', 'modified' (pinned hash mismatch), or 'unapproved'."""
+        if refresh:
+            self._refresh_if_changed()
+        name = getattr(skill, "name", "")
+        entry = self._approvals.get(name)
+        if not isinstance(entry, dict):
+            return "unapproved"
+        pinned_hash = str(entry.get("content_hash") or "").strip()
+        actual_hash = str(getattr(skill, "content_hash", "") or "").strip()
+        if pinned_hash and actual_hash and pinned_hash == actual_hash:
+            return "approved"
+        return "modified"
+
+    def is_approved(self, skill: Any, refresh: bool = True) -> bool:
+        return self.status(skill, refresh=refresh) == "approved"
+
+    def is_modified(self, skill: Any, refresh: bool = True) -> bool:
+        return self.status(skill, refresh=refresh) == "modified"
+
+    def list_approvals(self) -> Dict[str, Dict[str, Any]]:
+        """Reload and return a snapshot of all pinned skill approvals."""
+        self._refresh_if_changed()
+        with self._lock:
+            return {k: dict(v) for k, v in self._approvals.items()}

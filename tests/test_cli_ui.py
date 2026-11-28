@@ -108,7 +108,7 @@ def test_workbench_api_endpoints(tmp_path, monkeypatch):
             req = urllib.request.Request(
                 f"{base_url}/api/resolve",
                 data=resolve_body,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Origin": base_url},
                 method="POST"
             )
             resp = urllib.request.urlopen(req)
@@ -128,7 +128,7 @@ def test_workbench_api_endpoints(tmp_path, monkeypatch):
             req = urllib.request.Request(
                 f"{base_url}/api/taste",
                 data=save_body,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Origin": base_url},
                 method="POST"
             )
             resp = urllib.request.urlopen(req)
@@ -143,7 +143,7 @@ def test_workbench_api_endpoints(tmp_path, monkeypatch):
             req = urllib.request.Request(
                 f"{base_url}/api/presets/apply",
                 data=apply_preset_body,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Origin": base_url},
                 method="POST"
             )
             resp = urllib.request.urlopen(req)
@@ -161,7 +161,7 @@ def test_workbench_api_endpoints(tmp_path, monkeypatch):
             req = urllib.request.Request(
                 f"{base_url}/api/fingerprint/apply",
                 data=b"{}",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Origin": base_url},
                 method="POST"
             )
             resp = urllib.request.urlopen(req)
@@ -173,7 +173,7 @@ def test_workbench_api_endpoints(tmp_path, monkeypatch):
             malformed_req = urllib.request.Request(
                 f"{base_url}/api/resolve",
                 data=b"not-json-content",
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Origin": base_url},
                 method="POST"
             )
             with pytest.raises(urllib.error.HTTPError) as exc_info:

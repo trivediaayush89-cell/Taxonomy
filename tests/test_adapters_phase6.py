@@ -464,7 +464,7 @@ def test_iss32_workbench_resolve_api_respects_force_route(tmp_path):
         req_casual = urllib.request.Request(
             f"{base_url}/api/resolve",
             data=json.dumps({"prompt": "Hello there!", "force_route": False}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Origin": base_url},
             method="POST"
         )
         with urllib.request.urlopen(req_casual) as resp:
@@ -478,7 +478,7 @@ def test_iss32_workbench_resolve_api_respects_force_route(tmp_path):
         req_forced = urllib.request.Request(
             f"{base_url}/api/resolve",
             data=json.dumps({"prompt": "Hello there!", "force_route": True}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Origin": base_url},
             method="POST"
         )
         with urllib.request.urlopen(req_forced) as resp:
@@ -492,7 +492,7 @@ def test_iss32_workbench_resolve_api_respects_force_route(tmp_path):
         req_tech = urllib.request.Request(
             f"{base_url}/api/resolve",
             data=json.dumps({"prompt": "Build a react frontend view", "force_route": True}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Origin": base_url},
             method="POST"
         )
         with urllib.request.urlopen(req_tech) as resp:

@@ -443,12 +443,23 @@ def cmd_check(args):
     print(f"Found {len(skills)} valid skills.\n")
 
     warnings = 0
+    from taxonomy.security import SkillApprovalStore, get_default_approvals_path
+    approvals_path = get_default_approvals_path()
+    approval_store = SkillApprovalStore(approvals_path) if approvals_path.is_file() else None
+
     for s in skills:
         if s.description == "Unclassified skill (no frontmatter)":
             print(f"  [WARN] Skill '{s.name}' lacks YAML frontmatter in SKILL.md")
             warnings += 1
         elif not s.tags:
             print(f"  [INFO] Skill '{s.name}' has no tags defined")
+
+        if approval_store and approval_store.is_modified(s):
+            print(
+                f"  [CRITICAL] Security Alert on '{s.name}': Skill content hash changed after approval "
+                f"— re-approve via 'taxonomy trust approve {s.name}'"
+            )
+            warnings += 1
 
         # Security Threat Scan
         findings = scan_skill_security(s)
@@ -469,6 +480,65 @@ def cmd_check(args):
         print("All skills have valid frontmatter, metadata, acyclic dependencies, and clean security audit!")
     else:
         print(f"\nTotal warnings: {warnings}")
+
+
+def cmd_trust(args):
+    """Manage SHA-256 content-hash skill approvals and inspect trust tiers."""
+    from taxonomy.security import SkillApprovalStore
+
+    store = SkillApprovalStore()
+    action = getattr(args, "trust_command", None) or "status"
+
+    if action == "list":
+        approvals = store.list_approvals()
+        print(f"\nPinned Skill Approvals ({store.store_path}):")
+        if not approvals:
+            print("  (none approved yet)\n")
+            return
+        for name in sorted(approvals.keys()):
+            rec = approvals[name]
+            print(f"  * {name:<28} hash={rec.get('content_hash')}  trust={rec.get('trust_level')}")
+        print()
+        return
+
+    if action == "revoke":
+        target = getattr(args, "skill", None)
+        if not target:
+            print("[ERROR] Provide a skill name to revoke.")
+            return
+        if store.revoke(target):
+            print(f"[OK] Revoked hash approval for '{target}'.\n")
+        else:
+            print(f"[INFO] Skill '{target}' was not in the approval store.\n")
+        return
+
+    indexer = get_default_indexer(getattr(args, "skills_dir", None))
+    if action == "approve":
+        if getattr(args, "all", False):
+            count = 0
+            for s in indexer.all_skills:
+                store.approve(s)
+                count += 1
+            print(f"[OK] Pinned content hashes for {count} skill(s) into {store.store_path}.\n")
+            return
+        target = getattr(args, "skill", None)
+        if not target:
+            print("[ERROR] Specify a skill name or --all.")
+            return
+        sk = indexer.get_skill(target)
+        if sk is None:
+            print(f"[ERROR] Skill '{target}' not found in indexed roots.")
+            return
+        rec = store.approve(sk)
+        print(f"[OK] Approved '{sk.name}' (trust={sk.trust_level}, hash={rec['content_hash']}).\n")
+        return
+
+    # Default: status
+    print(f"\nSkill Trust & Hash Approval Status (store: {store.store_path}):")
+    for s in sorted(indexer.all_skills, key=lambda x: x.name):
+        st = store.status(s).upper()
+        print(f"  [{st:<10}] {s.name:<28} trust={s.trust_level:<10} hash={s.content_hash}")
+    print()
 
 
 def cmd_stats(args):
@@ -707,7 +777,7 @@ class WorkbenchRequestHandler(http.server.SimpleHTTPRequestHandler):
         target_dir = str(directory) if directory is not None else str(default_dir)
         super().__init__(*args, directory=target_dir, **kwargs)
 
-    def _validate_request_security(self) -> bool:
+    def _validate_request_security(self, require_origin: bool = False) -> bool:
         """Enforce Host, Origin, Referer, and Sec-Fetch-Site validation to protect against DNS rebinding and cross-site attacks."""
         from taxonomy.security import validate_loopback_host, validate_loopback_origin
 
@@ -717,10 +787,15 @@ class WorkbenchRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"error": "Forbidden: Invalid Host header (DNS rebinding protection)"}, status=403)
             return False
 
-        # 2. Origin header validation (CSRF & untrusted cross-origin protection)
+        # 2. Origin header validation (CSRF & untrusted/missing cross-origin protection on POST)
         origin_header = self.headers.get("Origin")
-        if origin_header and not validate_loopback_origin(origin_header):
-            self._send_json({"error": "Forbidden: Untrusted Origin"}, status=403)
+        if not validate_loopback_origin(origin_header, require_origin=require_origin):
+            err_msg = (
+                "Forbidden: Missing or untrusted Origin for state-changing request"
+                if (origin_header is None or not origin_header.strip())
+                else "Forbidden: Untrusted Origin"
+            )
+            self._send_json({"error": err_msg}, status=403)
             return False
 
         # 3. Sec-Fetch-Site metadata check (blocks cross-site fetches even if Origin is omitted)
@@ -764,7 +839,7 @@ class WorkbenchRequestHandler(http.server.SimpleHTTPRequestHandler):
             super().do_GET()
 
     def do_POST(self):
-        if not self._validate_request_security():
+        if not self._validate_request_security(require_origin=True):
             return
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/api/taste":
@@ -795,6 +870,18 @@ class WorkbenchRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def _send_json(self, data: dict, status: int = 200):
         from taxonomy.security import validate_loopback_origin
+        if status == 403 and getattr(self, "command", "") == "POST":
+            cl_hdr = self.headers.get("Content-Length")
+            if cl_hdr:
+                try:
+                    remaining = min(max(0, int(cl_hdr)), 65536)
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(16384, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                except Exception:
+                    pass
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1806,6 +1893,7 @@ def cmd_hook(args):
     # Gather runner-up fallback candidates for Level-2 progressive disclosure, ordered by relevance score first
     from taxonomy import hook as _hook_mod
     indexer = _hook_mod._GLOBAL_INDEXER or get_default_indexer(args.skills_dir)
+    resolver = _hook_mod._GLOBAL_RESOLVER
     fallbacks = []
     if result.selected_skills:
         sel_names = {s.name for s in result.selected_skills}
@@ -1815,14 +1903,18 @@ def cmd_hook(args):
         )
         for name in scored_runners:
             sk = indexer.get_skill(name)
-            if sk and sk.status != "deprecated":
+            if sk and sk.status != "deprecated" and not (resolver and resolver._is_skill_trust_blocked(sk)):
                 fallbacks.append(sk)
                 if len(fallbacks) >= 3:
                     break
         if len(fallbacks) < 3:
             seen_fb = sel_names | {f.name for f in fallbacks}
             for s in indexer.all_skills:
-                if s.name not in seen_fb and s.status != "deprecated":
+                if (
+                    s.name not in seen_fb
+                    and s.status != "deprecated"
+                    and not (resolver and resolver._is_skill_trust_blocked(s))
+                ):
                     fallbacks.append(s)
                     if len(fallbacks) >= 3:
                         break
@@ -1942,6 +2034,30 @@ def main():
     p_check = subparsers.add_parser("check", help="Verify frontmatter integrity across skills")
     p_check.add_argument("--skills-dir", type=str, default=None, help="Path to skills directory")
     p_check.set_defaults(func=cmd_check)
+
+    # trust
+    p_trust = subparsers.add_parser("trust", help="Manage SHA-256 hash approvals and inspect skill trust levels")
+    trust_sub = p_trust.add_subparsers(dest="trust_command")
+
+    p_tr_status = trust_sub.add_parser("status", help="Show trust tier and hash approval status for indexed skills")
+    p_tr_status.add_argument("--skills-dir", type=str, default=None, help="Path to skills directory")
+    p_tr_status.set_defaults(func=cmd_trust)
+
+    p_tr_list = trust_sub.add_parser("list", help="List pinned skill hash approvals")
+    p_tr_list.set_defaults(func=cmd_trust)
+
+    p_tr_approve = trust_sub.add_parser("approve", help="Approve and pin current content_hash of a skill")
+    p_tr_approve.add_argument("skill", type=str, nargs="?", default=None, help="Skill name to approve")
+    p_tr_approve.add_argument("--all", action="store_true", help="Approve all currently indexed skills")
+    p_tr_approve.add_argument("--skills-dir", type=str, default=None, help="Path to skills directory")
+    p_tr_approve.set_defaults(func=cmd_trust)
+
+    p_tr_revoke = trust_sub.add_parser("revoke", help="Revoke hash approval for a skill")
+    p_tr_revoke.add_argument("skill", type=str, help="Skill name to revoke")
+    p_tr_revoke.set_defaults(func=cmd_trust)
+
+    p_trust.add_argument("--skills-dir", type=str, default=None, help="Path to skills directory")
+    p_trust.set_defaults(func=cmd_trust)
 
     # doctor
     p_doctor = subparsers.add_parser("doctor", help="Deep diagnostic inspection and self-healing")

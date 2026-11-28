@@ -8,6 +8,8 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from taxonomy.locking import atomic_replace_with_retry, cross_process_lock
+
 DEFAULT_USAGE_PATH = Path(
     os.getenv("TAXONOMY_USAGE_PATH", "~/.gemini/antigravity/taxonomy_usage.json")
 ).expanduser()
@@ -38,7 +40,7 @@ class UsageTracker:
                 f"{self.log_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
             )
             tmp_path.write_text(payload, encoding="utf-8")
-            os.replace(tmp_path, self.log_path)
+            atomic_replace_with_retry(tmp_path, self.log_path)
         except Exception:
             try:
                 if "tmp_path" in locals() and tmp_path.exists():
@@ -48,33 +50,35 @@ class UsageTracker:
 
     def record_hit(self, skill_name: str) -> None:
         """Record an invocation hit for a skill."""
-        with self._lock:
-            now = time.time()
-            self._data = self._load()
-            skills = self._data.setdefault("skills", {})
-            entry = skills.setdefault(skill_name, {"hit_count": 0, "first_seen": now, "last_used": now})
-            entry["hit_count"] += 1
-            entry["last_used"] = now
-            self._data["total_queries"] = self._data.get("total_queries", 0) + 1
-            self._save()
+        with cross_process_lock(self.log_path):
+            with self._lock:
+                now = time.time()
+                self._data = self._load()
+                skills = self._data.setdefault("skills", {})
+                entry = skills.setdefault(skill_name, {"hit_count": 0, "first_seen": now, "last_used": now})
+                entry["hit_count"] += 1
+                entry["last_used"] = now
+                self._data["total_queries"] = self._data.get("total_queries", 0) + 1
+                self._save()
 
     def record_hits(self, skill_names: List[str]) -> None:
         """Record invocation hits for multiple skills in a single atomic save."""
         if not skill_names:
             return
-        with self._lock:
-            now = time.time()
-            self._data = self._load()
-            skills = self._data.setdefault("skills", {})
-            for name in skill_names:
-                clean = str(name).strip()
-                if not clean:
-                    continue
-                entry = skills.setdefault(clean, {"hit_count": 0, "first_seen": now, "last_used": now})
-                entry["hit_count"] += 1
-                entry["last_used"] = now
-            self._data["total_queries"] = self._data.get("total_queries", 0) + 1
-            self._save()
+        with cross_process_lock(self.log_path):
+            with self._lock:
+                now = time.time()
+                self._data = self._load()
+                skills = self._data.setdefault("skills", {})
+                for name in skill_names:
+                    clean = str(name).strip()
+                    if not clean:
+                        continue
+                    entry = skills.setdefault(clean, {"hit_count": 0, "first_seen": now, "last_used": now})
+                    entry["hit_count"] += 1
+                    entry["last_used"] = now
+                self._data["total_queries"] = self._data.get("total_queries", 0) + 1
+                self._save()
 
     def get_hit_count(self, skill_name: str) -> int:
         skills = self._data.get("skills", {})

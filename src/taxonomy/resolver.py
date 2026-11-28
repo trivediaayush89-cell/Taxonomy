@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import time
@@ -14,6 +15,7 @@ from taxonomy.bm25 import BM25Index
 from taxonomy.gate import CompoundGate
 from taxonomy.indexer import SkillIndexer
 from taxonomy.models import GateResult, ResolutionResult, SkillMetadata, SkillScore
+from taxonomy.security import SkillApprovalStore, get_default_approvals_path
 from taxonomy.taste import TasteProfile, load_taste_profile
 from taxonomy.efficacy import EfficacyTracker
 from taxonomy.dag import CyclicDependencyError, SkillDAG
@@ -446,6 +448,8 @@ class SkillResolver:
         allow_sentry_override: bool = False,
         route_tier_1: bool = False,
         fingerprint: Optional[Any] = None,
+        approval_store: Optional[SkillApprovalStore] = None,
+        require_skill_approval: Optional[bool] = None,
     ):
         self.indexer = indexer
         self.gate = CompoundGate(route_tier_1=route_tier_1)
@@ -494,6 +498,22 @@ class SkillResolver:
             except Exception:
                 self.efficacy_tracker = None
 
+        if require_skill_approval is None:
+            env_req = os.getenv("TAXONOMY_REQUIRE_APPROVAL", "").strip().lower()
+            self.require_skill_approval = env_req in ("1", "true", "yes")
+        else:
+            self.require_skill_approval = bool(require_skill_approval)
+
+        if approval_store is not None:
+            self.approval_store: Optional[SkillApprovalStore] = approval_store
+        else:
+            default_approvals = get_default_approvals_path()
+            self.approval_store = (
+                SkillApprovalStore(default_approvals)
+                if (self.require_skill_approval or default_approvals.is_file())
+                else None
+            )
+
         self.bm25_index = BM25Index()
         self.bm25_index.build(self.indexer.all_skills, catalog_hash=self.get_catalog_hash())
 
@@ -508,6 +528,52 @@ class SkillResolver:
             cached = _compile_skill_tokens(skill)
             self._compiled_cache[skill.name] = cached
         return cached
+
+    def _is_skill_trust_blocked(self, skill: SkillMetadata, refresh: bool = False) -> bool:
+        """Fail closed if a pinned skill was tampered with or unapproved when approval is required."""
+        if self.approval_store is None:
+            return bool(self.require_skill_approval and skill.trust_level in ("workspace", "community"))
+        st = self.approval_store.status(skill, refresh=refresh)
+        if st == "modified":
+            return True
+        if self.require_skill_approval and skill.trust_level in ("workspace", "community"):
+            return st != "approved"
+        return False
+
+    def _is_repo_local_taste_blocked(self, skill: SkillMetadata, direct_prefer: Set[str], refresh: bool = False) -> bool:
+        """Prevent cloned repo .taxonomy/taste.json from boosting unapproved repo-local skills."""
+        if skill.name in direct_prefer:
+            return False
+        if not self.taste_profile or self.taste_profile.source not in ("workspace", "workspace+user"):
+            return False
+        is_repo_local = skill.trust_level == "workspace"
+        if not is_repo_local and self.workspace_root and skill.path:
+            try:
+                Path(skill.path).resolve(strict=False).relative_to(self.workspace_root)
+                is_repo_local = True
+            except ValueError:
+                pass
+        if not is_repo_local:
+            return False
+        return not bool(self.approval_store and self.approval_store.is_approved(skill, refresh=refresh))
+
+    def _get_guarded_taste_bias(
+        self,
+        skill: SkillMetadata,
+        direct_prefer: Set[str],
+        allow_sentry_override: bool,
+    ) -> float:
+        """Return taste bias clamped against unapproved repo-local self-promotion."""
+        if not self.taste_profile:
+            return 0.0
+        bias = self.taste_profile.get_bias(
+            skill,
+            direct_prefer=direct_prefer,
+            allow_sentry_override=allow_sentry_override,
+        )
+        if bias > 0.0 and self._is_repo_local_taste_blocked(skill, direct_prefer):
+            return 0.0
+        return bias
 
     def _compute_efficacy_bias(self, skill_name: str) -> float:
         """Compute empirical outcome efficacy bias [-1.5, +1.5] if tracker is active (ISS-15/16)."""
@@ -720,6 +786,8 @@ class SkillResolver:
             taste_named_skills.update(self.taste_profile.avoid_skills)
             taste_named_skills.update(self.taste_profile.preferred_skills.values())
 
+        if self.approval_store is not None:
+            self.approval_store._refresh_if_changed()
         if self.enable_efficacy_bias and self.efficacy_tracker and hasattr(self.efficacy_tracker, "refresh_if_modified"):
             self.efficacy_tracker.refresh_if_modified()
         efficacy_skills_dict = (
@@ -741,7 +809,7 @@ class SkillResolver:
         ]
 
         for skill in candidate_skills:
-            if skill.status == "deprecated":
+            if skill.status == "deprecated" or self._is_skill_trust_blocked(skill):
                 continue
 
             if phase_categories and skill.category not in phase_categories:
@@ -775,13 +843,15 @@ class SkillResolver:
             has_taste_entry = skill.name in taste_named_skills
             has_eff_entry = skill.name in efficacy_named_skills
             has_real_lexical_hit = relevance_hits > 0 and score > 0.0
+            block_repo_local_taste = self._is_repo_local_taste_blocked(skill, direct_prefer)
 
-            # Direct CLI preference or domain-aligned positive taste preference (only if domain matched lexically)
+            # Direct CLI preference or domain-aligned positive taste preference (only if domain matched lexically
+            # and skill is not an unapproved repo-local skill being promoted by repo-local taste.json)
             if direct_prefer and skill.name in direct_prefer and not (suppress_ui_categories and is_ui_skill):
                 if score < 2.0:
                     score += 2.0
                 relevance_hits += 1
-            elif relevance_hits == 0 and has_taste_entry and self.taste_profile:
+            elif relevance_hits == 0 and has_taste_entry and self.taste_profile and not block_repo_local_taste:
                 is_backend_skill = skill.category.startswith(("backend.", "db.", "api."))
                 domain_aligned = (
                     (is_ui_skill and any_ui_lexical_hit and has_ui_signal and not (suppress_ui_categories or soft_suppress_ui))
@@ -813,7 +883,7 @@ class SkillResolver:
 
                 if not ((suppress_ui_categories or soft_suppress_ui) and is_ui_skill):
                     if self.taste_profile and not taste_is_empty:
-                        taste_bias = self.taste_profile.get_bias(
+                        taste_bias = self._get_guarded_taste_bias(
                             skill,
                             direct_prefer=direct_prefer,
                             allow_sentry_override=effective_allow_sentry_override,
@@ -1007,6 +1077,9 @@ class SkillResolver:
             temp_selected = list(selected_skills)
             temp_locked = set(locked_categories)
             for p in new_prereqs:
+                if self._is_skill_trust_blocked(p):
+                    has_prereq_conflict = True
+                    break
                 p_immune = is_protected_sentry(p, allow_override=effective_allow_sentry_override)
                 if (
                     self.taste_profile
@@ -1054,13 +1127,10 @@ class SkillResolver:
                 if p.category in self.exclusive_categories or p.category in VISUAL_AUTHORITY_CATEGORIES:
                     locked_categories.add(p.category)
                 if p.name not in skill_score_details:
-                    p_taste = (
-                        self.taste_profile.get_bias(
-                            p,
-                            direct_prefer=direct_prefer,
-                            allow_sentry_override=effective_allow_sentry_override,
-                        )
-                        if self.taste_profile else 0.0
+                    p_taste = self._get_guarded_taste_bias(
+                        p,
+                        direct_prefer=direct_prefer,
+                        allow_sentry_override=effective_allow_sentry_override,
                     )
                     p_eff = self._compute_efficacy_bias(p.name)
                     p_base = 2.0
@@ -1118,7 +1188,7 @@ class SkillResolver:
                 candidates = [s for s in all_skills if s.category == role_cat and s.status != "deprecated"]
                 valid_candidates = []
                 for cand in candidates:
-                    if cand.name in selected_names_set or cand.name in conflicted_out:
+                    if cand.name in selected_names_set or cand.name in conflicted_out or self._is_skill_trust_blocked(cand):
                         continue
                     if any(cand.name in sel.conflicts_with or sel.name in cand.conflicts_with for sel in selected_skills):
                         conflicted_out.add(cand.name)
@@ -1149,13 +1219,10 @@ class SkillResolver:
                     valid_candidates.sort(
                         key=lambda c: (
                             -scores.get(c.name, 0.0),
-                            -(
-                                self.taste_profile.get_bias(
-                                    c,
-                                    direct_prefer=direct_prefer,
-                                    allow_sentry_override=effective_allow_sentry_override,
-                                )
-                                if self.taste_profile else 0.0
+                            -self._get_guarded_taste_bias(
+                                c,
+                                direct_prefer=direct_prefer,
+                                allow_sentry_override=effective_allow_sentry_override,
                             ),
                             -(self.efficacy_tracker.get_skill_stats(c.name).win_rate if (self.efficacy_tracker and self.efficacy_tracker.get_skill_stats(c.name)) else 0.0),
                             -c.priority,
@@ -1178,6 +1245,9 @@ class SkillResolver:
                         temp_p_selected = list(selected_skills)
                         temp_p_locked = set(locked_categories)
                         for p in new_partner_prereqs:
+                            if self._is_skill_trust_blocked(p):
+                                has_p_conflict = True
+                                break
                             p_immune = is_protected_sentry(p, allow_override=effective_allow_sentry_override)
                             if (
                                 self.taste_profile
@@ -1225,13 +1295,10 @@ class SkillResolver:
                             if p.category in self.exclusive_categories or p.category in VISUAL_AUTHORITY_CATEGORIES:
                                 locked_categories.add(p.category)
                             if p.name not in skill_score_details:
-                                r_taste = (
-                                    self.taste_profile.get_bias(
-                                        p,
-                                        direct_prefer=direct_prefer,
-                                        allow_sentry_override=effective_allow_sentry_override,
-                                    )
-                                    if self.taste_profile else 0.0
+                                r_taste = self._get_guarded_taste_bias(
+                                    p,
+                                    direct_prefer=direct_prefer,
+                                    allow_sentry_override=effective_allow_sentry_override,
                                 )
                                 r_eff = self._compute_efficacy_bias(p.name)
                                 r_base = 2.0
@@ -1253,13 +1320,10 @@ class SkillResolver:
                         if partner.category in self.exclusive_categories or partner.category in VISUAL_AUTHORITY_CATEGORIES:
                             locked_categories.add(partner.category)
                         if partner.name not in skill_score_details:
-                            p_taste_bias = (
-                                self.taste_profile.get_bias(
-                                    partner,
-                                    direct_prefer=direct_prefer,
-                                    allow_sentry_override=effective_allow_sentry_override,
-                                )
-                                if self.taste_profile else 0.0
+                            p_taste_bias = self._get_guarded_taste_bias(
+                                partner,
+                                direct_prefer=direct_prefer,
+                                allow_sentry_override=effective_allow_sentry_override,
                             )
                             p_eff_bias = self._compute_efficacy_bias(partner.name)
                             p_base = 2.0
@@ -1282,7 +1346,7 @@ class SkillResolver:
                 if name in conflicted_out or name in selected_names_set:
                     continue
                 cand = self.indexer.get_skill(name)
-                if cand is None or cand.status == "deprecated":
+                if cand is None or cand.status == "deprecated" or self._is_skill_trust_blocked(cand):
                     continue
                 cand_immune = is_protected_sentry(cand, allow_override=effective_allow_sentry_override)
                 if (

@@ -12,6 +12,7 @@ Measures physical developer outcomes ($0 token cost, < 1ms execution):
 """
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 import logging
 import math
@@ -23,6 +24,8 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+from taxonomy.locking import atomic_replace_with_retry, cross_process_lock
 
 logger = logging.getLogger("taxonomy.efficacy")
 
@@ -474,6 +477,7 @@ class EfficacyTracker:
         self._skills: Dict[str, SkillEfficacyRecord] = {}
         self._sessions: List[AttributionSession] = []
         self._last_loaded_mtime: float = 0.0
+        self._last_disk_digest: Optional[str] = None
         self._lock = threading.RLock()
         self._load()
 
@@ -482,10 +486,12 @@ class EfficacyTracker:
         with self._lock:
             if not self.storage_path.is_file():
                 self._last_loaded_mtime = 0.0
+                self._last_disk_digest = None
                 return
             try:
                 st = self.storage_path.stat()
                 text = self.storage_path.read_text(encoding="utf-8")
+                self._last_disk_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 data = json.loads(text)
                 skills_data = data.get("skills", {})
                 self._skills = {}
@@ -499,6 +505,23 @@ class EfficacyTracker:
                 self._last_loaded_mtime = st.st_mtime
             except Exception as e:
                 logger.warning(f"Could not load efficacy database from {self.storage_path} (failing open): {e}")
+
+    def _sync_from_disk_locked(self) -> None:
+        """Reload disk state inside lock only if storage_path changed externally."""
+        if not self.storage_path.is_file():
+            if self._last_disk_digest is not None:
+                self._skills = {}
+                self._sessions = []
+                self._last_loaded_mtime = 0.0
+                self._last_disk_digest = None
+            return
+        try:
+            text = self.storage_path.read_text(encoding="utf-8")
+            digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            if digest != self._last_disk_digest:
+                self._load()
+        except Exception:
+            pass
 
     def refresh_if_modified(self) -> None:
         """Reload telemetry from disk if storage file mtime changed externally."""
@@ -529,7 +552,8 @@ class EfficacyTracker:
                 try:
                     with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
                         f.write(content)
-                    os.replace(tmp_file, str(self.storage_path))
+                    atomic_replace_with_retry(tmp_file, self.storage_path)
+                    self._last_disk_digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
                     if self.storage_path.is_file():
                         self._last_loaded_mtime = self.storage_path.stat().st_mtime
                 except Exception:
@@ -601,19 +625,21 @@ class EfficacyTracker:
             skill_versions=dict(skill_versions) if skill_versions else {},
         )
 
-        with self._lock:
-            for s_name in clean_skills:
-                rec = self._skills.setdefault(s_name, SkillEfficacyRecord(skill_name=s_name))
-                rec.total_dispatches += 1
-                rec.last_dispatched = now
-                if skill_hashes and s_name in skill_hashes and not rec.content_hash:
-                    rec.content_hash = skill_hashes[s_name]
-                    if skill_versions and s_name in skill_versions:
-                        rec.version = skill_versions[s_name]
+        with cross_process_lock(self.storage_path):
+            with self._lock:
+                self._sync_from_disk_locked()
+                for s_name in clean_skills:
+                    rec = self._skills.setdefault(s_name, SkillEfficacyRecord(skill_name=s_name))
+                    rec.total_dispatches += 1
+                    rec.last_dispatched = now
+                    if skill_hashes and s_name in skill_hashes and not rec.content_hash:
+                        rec.content_hash = skill_hashes[s_name]
+                        if skill_versions and s_name in skill_versions:
+                            rec.version = skill_versions[s_name]
 
-            self._sessions.append(session)
-            self._save()
-            return session
+                self._sessions.append(session)
+                self._save()
+                return session
 
     def evaluate_session(
         self,
@@ -625,6 +651,7 @@ class EfficacyTracker:
     ) -> Optional[AttributionSession]:
         """Evaluate physical Git and test outcome for an active or past session."""
         with self._lock:
+            self._sync_from_disk_locked()
             session: Optional[AttributionSession] = None
             for s in reversed(self._sessions):
                 if s.session_id == session_id:
@@ -636,15 +663,23 @@ class EfficacyTracker:
                 return None
 
             ws = Path(session.workspace_root)
-            if files_touched:
-                session.files_touched = sorted(list(set(session.files_touched + files_touched)))
+            merged_files_touched = (
+                sorted(list(set(session.files_touched + files_touched)))
+                if files_touched
+                else list(session.files_touched)
+            )
+            session_mode = session.session_mode
+            dispatched_skills = list(session.dispatched_skills)
+            initial_commit = session.initial_commit
+            initial_dirty_files = list(session.initial_dirty_files)
+            base_skill_weights = dict(session.skill_weights)
 
         is_advisory_session = (
-            session.session_mode in ("advisory", "audit", "review")
-            or _is_advisory_pod(session.dispatched_skills)
+            session_mode in ("advisory", "audit", "review")
+            or _is_advisory_pod(dispatched_skills)
         )
 
-        # 1. Determine Git / Advisory Outcome (ISS-18)
+        # 1. Determine Git / Advisory Outcome (ISS-18) outside cross-process lock
         outcome = "unknown"
         if force_outcome and force_outcome in OUTCOME_WEIGHTS:
             outcome = force_outcome
@@ -659,18 +694,18 @@ class EfficacyTracker:
             current_dirty = GitInspector.get_dirty_files(ws)
 
             head_advanced = bool(
-                (session.initial_commit and current_head and session.initial_commit != current_head)
-                or (session.initial_commit is None and current_head is not None)
+                (initial_commit and current_head and initial_commit != current_head)
+                or (initial_commit is None and current_head is not None)
             )
 
             if head_advanced:
-                if session.initial_commit and current_head:
-                    committed_files = GitInspector.get_committed_files(ws, session.initial_commit, current_head)
+                if initial_commit and current_head:
+                    committed_files = GitInspector.get_committed_files(ws, initial_commit, current_head)
                 else:
                     committed_files = []
 
-                if session.files_touched and committed_files:
-                    touched_set = {f.replace("\\", "/").lower() for f in session.files_touched}
+                if merged_files_touched and committed_files:
+                    touched_set = {f.replace("\\", "/").lower() for f in merged_files_touched}
                     if any(cf.lower() in touched_set for cf in committed_files):
                         outcome = "committed"
                     elif any(f.lower() in touched_set for f in current_dirty):
@@ -682,9 +717,9 @@ class EfficacyTracker:
                 else:
                     outcome = "committed"
             else:
-                new_dirty = [f for f in current_dirty if f not in session.initial_dirty_files]
-                if session.files_touched:
-                    norm_touched = {f.replace("\\", "/").lower() for f in session.files_touched}
+                new_dirty = [f for f in current_dirty if f not in initial_dirty_files]
+                if merged_files_touched:
+                    norm_touched = {f.replace("\\", "/").lower() for f in merged_files_touched}
                     is_retained = any(f.lower() in norm_touched for f in current_dirty)
                     if is_retained:
                         outcome = "retained"
@@ -704,7 +739,7 @@ class EfficacyTracker:
         if test_passed is True:
             test_outcome = "passed"
         elif test_passed is False:
-            if session.session_mode == "tdd":
+            if session_mode == "tdd":
                 test_outcome = "tdd_red"  # Failing test during TDD red phase is intentional (0.0 weight)
             else:
                 test_outcome = "failed"
@@ -714,16 +749,16 @@ class EfficacyTracker:
 
         # 4. Domain Extension Analysis for Per-Skill Attribution Weighting (ISS-17)
         # Always compute from base session.skill_weights so repeated evaluate_session calls never compound dampening!
-        effective_weights = dict(session.skill_weights)
-        if len(session.dispatched_skills) > 1 and session.files_touched:
-            touched_exts = {Path(f).suffix.lower() for f in session.files_touched if Path(f).suffix}
+        effective_weights = dict(base_skill_weights)
+        if len(dispatched_skills) > 1 and merged_files_touched:
+            touched_exts = {Path(f).suffix.lower() for f in merged_files_touched if Path(f).suffix}
             has_ui_exts = bool(touched_exts & UI_EXTENSIONS)
             has_backend_exts = bool(touched_exts & BACKEND_EXTENSIONS)
             has_blockchain_exts = bool(touched_exts & BLOCKCHAIN_EXTENSIONS)
 
-            domains_in_pod = {_get_skill_domain(s) for s in session.dispatched_skills}
+            domains_in_pod = {_get_skill_domain(s) for s in dispatched_skills}
 
-            for s_name in session.dispatched_skills:
+            for s_name in dispatched_skills:
                 s_dom = _get_skill_domain(s_name)
                 curr_w = effective_weights.get(s_name, 1.0)
                 if s_dom == "frontend" and not has_ui_exts and (has_backend_exts or has_blockchain_exts) and ("backend" in domains_in_pod or "blockchain" in domains_in_pod):
@@ -734,97 +769,108 @@ class EfficacyTracker:
                     effective_weights[s_name] = round(curr_w * 0.25, 2)
 
         # 5. Update Dispatched Skills Aggregates (Idempotent update + Version Tracking ISS-19)
-        with self._lock:
-            prev_evaluated = session.status == "evaluated"
-            prev_outcome = session.outcome if prev_evaluated else None
-            prev_test = session.test_outcome if prev_evaluated else None
-            prev_score_delta = session.score_delta if prev_evaluated else 0.0
-            prev_applied_weights = dict(session.applied_skill_weights) if prev_evaluated else {}
+        with cross_process_lock(self.storage_path):
+            with self._lock:
+                self._sync_from_disk_locked()
+                session = None
+                for s in reversed(self._sessions):
+                    if s.session_id == session_id:
+                        session = s
+                        break
+                if not session:
+                    logger.warning(f"Attribution session '{session_id}' vanished before commit.")
+                    return None
+                session.files_touched = merged_files_touched
+                prev_evaluated = session.status == "evaluated"
+                prev_outcome = session.outcome if prev_evaluated else None
+                prev_test = session.test_outcome if prev_evaluated else None
+                prev_score_delta = session.score_delta if prev_evaluated else 0.0
+                prev_applied_weights = dict(session.applied_skill_weights) if prev_evaluated else {}
 
-            for s_name in session.dispatched_skills:
-                rec = self._skills.setdefault(s_name, SkillEfficacyRecord(skill_name=s_name))
-                skill_w = effective_weights.get(s_name, 1.0)
+                for s_name in session.dispatched_skills:
+                    rec = self._skills.setdefault(s_name, SkillEfficacyRecord(skill_name=s_name))
+                    skill_w = effective_weights.get(s_name, 1.0)
 
-                # Rollback previous session impact using the exact weight applied during that evaluation
-                if prev_evaluated:
-                    prev_w = prev_applied_weights.get(s_name, session.skill_weights.get(s_name, 1.0))
-                    if prev_outcome == "committed":
-                        rec.commits_count = max(0, rec.commits_count - 1)
-                    elif prev_outcome == "consulted":
-                        rec.consulted_count = max(0, rec.consulted_count - 1)
-                    elif prev_outcome == "retained":
-                        rec.retains_count = max(0, rec.retains_count - 1)
-                    elif prev_outcome == "discarded":
-                        rec.discards_count = max(0, rec.discards_count - 1)
+                    # Rollback previous session impact using the exact weight applied during that evaluation
+                    if prev_evaluated:
+                        prev_w = prev_applied_weights.get(s_name, session.skill_weights.get(s_name, 1.0))
+                        if prev_outcome == "committed":
+                            rec.commits_count = max(0, rec.commits_count - 1)
+                        elif prev_outcome == "consulted":
+                            rec.consulted_count = max(0, rec.consulted_count - 1)
+                        elif prev_outcome == "retained":
+                            rec.retains_count = max(0, rec.retains_count - 1)
+                        elif prev_outcome == "discarded":
+                            rec.discards_count = max(0, rec.discards_count - 1)
 
-                    if prev_test == "passed":
-                        rec.tests_passed = max(0, rec.tests_passed - 1)
-                    elif prev_test == "failed":
-                        rec.tests_failed = max(0, rec.tests_failed - 1)
+                        if prev_test == "passed":
+                            rec.tests_passed = max(0, rec.tests_passed - 1)
+                        elif prev_test == "failed":
+                            rec.tests_failed = max(0, rec.tests_failed - 1)
 
-                    rec.net_score -= prev_score_delta * prev_w
-                else:
-                    rec.evaluated_sessions += 1
+                        rec.net_score -= prev_score_delta * prev_w
+                    else:
+                        rec.evaluated_sessions += 1
 
-                # Version / Content Hash Update & Archiving (ISS-19)
-                new_hash = session.skill_hashes.get(s_name)
-                new_ver = session.skill_versions.get(s_name, "1.0.0")
-                if new_hash and rec.content_hash and new_hash != rec.content_hash:
-                    archive_key = f"{rec.version}@{rec.content_hash[:8]}"
-                    rec.version_history[archive_key] = {
-                        "version": rec.version,
-                        "content_hash": rec.content_hash,
-                        "commits_count": rec.commits_count,
-                        "consulted_count": rec.consulted_count,
-                        "retains_count": rec.retains_count,
-                        "discards_count": rec.discards_count,
-                        "tests_passed": rec.tests_passed,
-                        "tests_failed": rec.tests_failed,
-                        "net_score": round(rec.net_score, 2),
-                        "archived_at": time.time(),
-                    }
-                    # Decay historical metrics by 50% on skill modification
-                    rec.commits_count = int(rec.commits_count * 0.5)
-                    rec.consulted_count = int(rec.consulted_count * 0.5)
-                    rec.retains_count = int(rec.retains_count * 0.5)
-                    rec.discards_count = int(rec.discards_count * 0.5)
-                    rec.tests_passed = int(rec.tests_passed * 0.5)
-                    rec.tests_failed = int(rec.tests_failed * 0.5)
-                    rec.net_score = round(rec.net_score * 0.5, 2)
-                    rec.content_hash = new_hash
-                    rec.version = new_ver
-                elif new_hash and not rec.content_hash:
-                    rec.content_hash = new_hash
-                    rec.version = new_ver
+                    # Version / Content Hash Update & Archiving (ISS-19)
+                    new_hash = session.skill_hashes.get(s_name)
+                    new_ver = session.skill_versions.get(s_name, "1.0.0")
+                    if new_hash and rec.content_hash and new_hash != rec.content_hash:
+                        archive_key = f"{rec.version}@{rec.content_hash[:8]}"
+                        rec.version_history[archive_key] = {
+                            "version": rec.version,
+                            "content_hash": rec.content_hash,
+                            "commits_count": rec.commits_count,
+                            "consulted_count": rec.consulted_count,
+                            "retains_count": rec.retains_count,
+                            "discards_count": rec.discards_count,
+                            "tests_passed": rec.tests_passed,
+                            "tests_failed": rec.tests_failed,
+                            "net_score": round(rec.net_score, 2),
+                            "archived_at": time.time(),
+                        }
+                        # Decay historical metrics by 50% on skill modification
+                        rec.commits_count = int(rec.commits_count * 0.5)
+                        rec.consulted_count = int(rec.consulted_count * 0.5)
+                        rec.retains_count = int(rec.retains_count * 0.5)
+                        rec.discards_count = int(rec.discards_count * 0.5)
+                        rec.tests_passed = int(rec.tests_passed * 0.5)
+                        rec.tests_failed = int(rec.tests_failed * 0.5)
+                        rec.net_score = round(rec.net_score * 0.5, 2)
+                        rec.content_hash = new_hash
+                        rec.version = new_ver
+                    elif new_hash and not rec.content_hash:
+                        rec.content_hash = new_hash
+                        rec.version = new_ver
 
-                # Apply new outcome counts
-                if outcome == "committed":
-                    rec.commits_count += 1
-                elif outcome == "consulted":
-                    rec.consulted_count += 1
-                elif outcome == "retained":
-                    rec.retains_count += 1
-                elif outcome == "discarded":
-                    rec.discards_count += 1
+                    # Apply new outcome counts
+                    if outcome == "committed":
+                        rec.commits_count += 1
+                    elif outcome == "consulted":
+                        rec.consulted_count += 1
+                    elif outcome == "retained":
+                        rec.retains_count += 1
+                    elif outcome == "discarded":
+                        rec.discards_count += 1
 
-                if test_outcome == "passed":
-                    rec.tests_passed += 1
-                elif test_outcome == "failed":
-                    rec.tests_failed += 1
+                    if test_outcome == "passed":
+                        rec.tests_passed += 1
+                    elif test_outcome == "failed":
+                        rec.tests_failed += 1
 
-                rec.net_score += base_delta * skill_w
+                    rec.net_score += base_delta * skill_w
 
-            # Update Session
-            session.applied_skill_weights = effective_weights
-            session.status = "evaluated"
-            session.outcome = outcome
-            session.test_outcome = test_outcome
-            session.score_delta = base_delta
-            if notes:
-                session.notes = notes
+                # Update Session
+                session.applied_skill_weights = effective_weights
+                session.status = "evaluated"
+                session.outcome = outcome
+                session.test_outcome = test_outcome
+                session.score_delta = base_delta
+                if notes:
+                    session.notes = notes
 
-            self._save()
-            return session
+                self._save()
+                return session
 
     def record_direct_outcome(
         self,
@@ -945,6 +991,8 @@ class EfficacyTracker:
 
     def reset(self) -> None:
         """Reset and wipe efficacy records."""
-        self._skills.clear()
-        self._sessions.clear()
-        self._save()
+        with cross_process_lock(self.storage_path):
+            with self._lock:
+                self._skills.clear()
+                self._sessions.clear()
+                self._save()

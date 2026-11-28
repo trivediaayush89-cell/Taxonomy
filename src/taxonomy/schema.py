@@ -17,6 +17,14 @@ from taxonomy.security import (
 
 FRONTMATTER_REGEX = re.compile(r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", re.DOTALL)
 
+# Ordinal trust hierarchy enforced by filesystem location; skills may self-downgrade, never self-escalate.
+TRUST_LEVEL_RANK = {
+    "community": 0,
+    "workspace": 1,
+    "user": 2,
+    "builtin": 3,
+}
+
 
 def infer_trust_level(resolved_file: Path, skills_root: Optional[Path] = None) -> str:
     """Infer provenance trust level based on file system hierarchy."""
@@ -94,12 +102,16 @@ def parse_skill_markdown(
         category = str(data.get("category") or "general").strip()
         version = str(data.get("version") or "1.0.0").strip()
 
-        # Provenance and Trust
+        # Provenance and Trust: filesystem boundary sets ceiling; frontmatter can downgrade, never escalate
+        inferred_trust = infer_trust_level(resolved_file, skills_root)
         trust_level_declared = str(data.get("trust_level") or "").lower().strip()
-        if trust_level_declared in ("builtin", "user", "workspace", "community"):
+        if (
+            trust_level_declared in TRUST_LEVEL_RANK
+            and TRUST_LEVEL_RANK[trust_level_declared] <= TRUST_LEVEL_RANK[inferred_trust]
+        ):
             trust_level = trust_level_declared
         else:
-            trust_level = infer_trust_level(resolved_file, skills_root)
+            trust_level = inferred_trust
 
         provenance = str(data.get("provenance") or "").strip() or None
 

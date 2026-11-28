@@ -653,6 +653,7 @@ class SkillResolver:
         touched_files: Optional[List[str]] = None,
         error_text: Optional[str] = None,
         git_diff: Optional[str] = None,
+        record_telemetry: bool = True,
     ) -> ResolutionResult:
         """Resolve a prompt to a ranked subset of specialized skills using optional workspace context and taste profiles."""
         start_time = time.perf_counter()
@@ -678,7 +679,7 @@ class SkillResolver:
 
         # Step 1: Gate evaluation
         t_before_gate = time.perf_counter()
-        gate_res = self.gate.evaluate(effective_prompt)
+        gate_res = self.gate.evaluate(effective_prompt, record_telemetry=record_telemetry)
         gate_io_overhead = max(0.0, (time.perf_counter() - t_before_gate) - (gate_res.latency_ms / 1000.0))
         start_time += gate_io_overhead
 
@@ -1441,20 +1442,21 @@ class SkillResolver:
             shadow_skills = list(selected_skills)
             selected_skills = []
 
-        from taxonomy.telemetry import telemetry
-        if shadow_mode:
-            telemetry.record_shadow(
-                prompt=prompt,
-                shadow_skills=[s.name for s in shadow_skills],
-                latency_ms=total_elapsed,
-            )
-        else:
-            telemetry.record_resolution(
-                selected_names,
-                total_elapsed,
-                taste_applied=taste_applied,
-                profile_source=active_taste_source,
-            )
+        if record_telemetry:
+            from taxonomy.telemetry import telemetry
+            if shadow_mode:
+                telemetry.record_shadow(
+                    prompt=prompt,
+                    shadow_skills=[s.name for s in shadow_skills],
+                    latency_ms=total_elapsed,
+                )
+            else:
+                telemetry.record_resolution(
+                    selected_names,
+                    total_elapsed,
+                    taste_applied=taste_applied,
+                    profile_source=active_taste_source,
+                )
 
         catalog_hash = self.get_catalog_hash()
         config_hash = self.compute_config_hash(

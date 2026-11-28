@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 from taxonomy.indexer import SkillIndexer
 from taxonomy.models import ResolutionResult, SkillMetadata
 from taxonomy.resolver import SkillResolver
+from taxonomy.taste import TasteProfile
 
 
 class BenchmarkResult:
@@ -107,12 +108,19 @@ class BenchmarkResult:
         print("TOKEN ECONOMICS & CONTEXT SAVINGS:")
         print(f"  Net Savings vs Naive All-Skills : {self.token_savings_pct_vs_naive:>6.2f}%")
         print(f"  Net Savings vs Progressive Disc: {self.token_savings_pct_vs_progressive:>6.2f}%")
+        routed_prog_pct = self.baseline_comparison.get("savings_vs_progressive_routed_only_pct")
+        if routed_prog_pct is not None:
+            print(f"  Routed-Only vs Progressive Disc: {routed_prog_pct:>6.2f}%")
         naive_tok = self.baseline_comparison.get("naive_total_tokens", 0)
         prog_tok = self.baseline_comparison.get("progressive_total_tokens", 0)
         tax_tok = self.baseline_comparison.get("taxonomy_total_tokens", 0)
+        body_tok = self.baseline_comparison.get("taxonomy_body_tokens", tax_tok)
+        l2_tok = self.baseline_comparison.get("taxonomy_level2_recovery_tokens", 0)
+        avg_card = self.baseline_comparison.get("progressive_summary_tokens_per_skill_avg", 0)
+        prog_vs_naive = self.baseline_comparison.get("progressive_vs_naive_savings_pct", 0.0)
         print(f"    - Naive Full-Catalog Injection: {naive_tok:,} total prompt tokens")
-        print(f"    - Progressive Summary Headers : {prog_tok:,} total prompt tokens")
-        print(f"    - Taxonomy Gated Dispatch     : {tax_tok:,} total prompt tokens")
+        print(f"    - Progressive Summary Headers : {prog_tok:,} tokens (~{avg_card}/card; {prog_vs_naive:.2f}% vs Naive)")
+        print(f"    - Taxonomy Gated Dispatch     : {tax_tok:,} total ({body_tok:,} bodies + {l2_tok:,} Level-2 cards)")
         print("-" * 65)
         print("LATENCY DISTRIBUTION (Local In-Process):")
         print(f"  p50 Resolution Latency      : {self.latency_p50_ms:>6.3f} ms")
@@ -138,18 +146,28 @@ class BenchmarkRunner:
         catalog_path: Path,
         max_skills: int = 3,
         enable_triad: bool = False,
+        include_level2_recovery_cards: bool = True,
+        max_recovery_cards: int = 3,
     ):
         self.dataset_path = Path(dataset_path)
         self.catalog_path = Path(catalog_path)
         self.max_skills = max_skills
         self.enable_triad = enable_triad
+        self.include_level2_recovery_cards = include_level2_recovery_cards
+        self.max_recovery_cards = max_recovery_cards
 
         self.indexer = SkillIndexer([self.catalog_path])
         self.indexer.scan()
+        # Hermetic isolation: never read ambient workspace/user taste, efficacy, or approval state
         self.resolver = SkillResolver(
             self.indexer,
             max_skills=self.max_skills,
+            taste_profile=TasteProfile(),
+            enable_efficacy_bias=False,
+            efficacy_tracker=None,
             enable_triad=self.enable_triad,
+            approval_store=None,
+            require_skill_approval=False,
         )
 
         # Precompute empirical token footprints for the catalog
@@ -163,6 +181,34 @@ class BenchmarkRunner:
 
         self.total_catalog_body_tokens = sum(self.skill_body_tokens.values())
         self.total_catalog_summary_tokens = sum(self.skill_summary_tokens.values())
+
+    def _select_recovery_cards(self, res: ResolutionResult, selected_names: List[str]) -> List[str]:
+        """Select up to max_recovery_cards runner-up candidates matching cmd_hook Level-2 injection."""
+        if not self.include_level2_recovery_cards or self.max_recovery_cards <= 0 or not selected_names:
+            return []
+        sel_set = set(selected_names)
+        fallbacks: List[str] = []
+        scored_runners = sorted(
+            (n for n, sc in res.skill_scores.items() if n not in sel_set and sc.final_score > 0),
+            key=lambda n: (-res.skill_scores[n].final_score, n),
+        )
+        for name in scored_runners:
+            sk = self.indexer.get_skill(name)
+            if sk and sk.status != "deprecated" and not self.resolver._is_skill_trust_blocked(sk):
+                fallbacks.append(name)
+                if len(fallbacks) >= self.max_recovery_cards:
+                    return fallbacks
+        for s in self.indexer.all_skills:
+            if (
+                s.name not in sel_set
+                and s.name not in fallbacks
+                and s.status != "deprecated"
+                and not self.resolver._is_skill_trust_blocked(s)
+            ):
+                fallbacks.append(s.name)
+                if len(fallbacks) >= self.max_recovery_cards:
+                    break
+        return fallbacks
 
     def run(self) -> BenchmarkResult:
         with open(self.dataset_path, "r", encoding="utf-8") as f:
@@ -192,134 +238,140 @@ class BenchmarkRunner:
         naive_total_tokens = 0
         progressive_total_tokens = 0
         taxonomy_total_tokens = 0
+        taxonomy_body_tokens = 0
+        taxonomy_level2_recovery_tokens = 0
+        progressive_routed_only_tokens = 0
+        taxonomy_routed_only_tokens = 0
 
-        from taxonomy.telemetry import telemetry
-        prev_persist = telemetry.persist
-        telemetry.persist = False
-        try:
-            for item in dataset:
-                prompt = item["prompt"]
-                expected_gate = bool(item.get("expected_gate", True))
-                expected_skills = set(item.get("expected_skills", []))
-                acceptable_fallbacks = set(item.get("acceptable_fallbacks", []))
-                valid_targets = expected_skills | acceptable_fallbacks
+        for item in dataset:
+            prompt = item["prompt"]
+            expected_gate = bool(item.get("expected_gate", True))
+            expected_skills = set(item.get("expected_skills", []))
+            acceptable_fallbacks = set(item.get("acceptable_fallbacks", []))
+            valid_targets = expected_skills | acceptable_fallbacks
 
-                if expected_gate:
-                    total_expected_gated += 1
-                else:
-                    total_expected_casual += 1
+            if expected_gate:
+                total_expected_gated += 1
+            else:
+                total_expected_casual += 1
 
-                start_t = time.perf_counter()
-                res = self.resolver.resolve(prompt)
-                duration_ms = (time.perf_counter() - start_t) * 1000.0
-                latencies.append(duration_ms)
+            start_t = time.perf_counter()
+            res = self.resolver.resolve(prompt, record_telemetry=False)
+            duration_ms = (time.perf_counter() - start_t) * 1000.0
+            latencies.append(duration_ms)
 
-                # A query is actively routed if gate said should_route and resolver did not abstain
-                actual_gate = res.gate.should_route and not res.abstained
-                selected_names = [s.name for s in res.selected_skills]
+            # A query is actively routed if gate said should_route and resolver did not abstain
+            actual_gate = res.gate.should_route and not res.abstained
+            selected_names = [s.name for s in res.selected_skills]
 
-                # 1. Gate Accuracy Metrics
-                if actual_gate == expected_gate:
-                    gate_correct += 1
-                if expected_gate and not actual_gate:
-                    false_bypasses += 1
-                if not expected_gate and actual_gate:
-                    false_triggers += 1
+            # 1. Gate Accuracy Metrics
+            if actual_gate == expected_gate:
+                gate_correct += 1
+            if expected_gate and not actual_gate:
+                false_bypasses += 1
+            if not expected_gate and actual_gate:
+                false_triggers += 1
 
-                # 2. Token Calculations
-                # Baseline 1 (Naive): Injects all skills in catalog regardless of prompt
-                naive_tokens = self.total_catalog_body_tokens
-                naive_total_tokens += naive_tokens
+            # 2. Token Calculations
+            # Baseline 1 (Naive): Injects all skills in catalog regardless of prompt
+            naive_tokens = self.total_catalog_body_tokens
+            naive_total_tokens += naive_tokens
 
-                # Baseline 2 (Progressive): Injects all skill summaries, plus full body for routed skills
-                prog_tokens = self.total_catalog_summary_tokens + sum(
-                    self.skill_body_tokens.get(name, 500) for name in selected_names
-                )
-                progressive_total_tokens += prog_tokens
+            # Baseline 2 (Progressive): Injects all skill summaries, plus full body for routed skills
+            prog_tokens = self.total_catalog_summary_tokens + sum(
+                self.skill_body_tokens.get(name, 500) for name in selected_names
+            )
+            progressive_total_tokens += prog_tokens
 
-                # Taxonomy: 0 tokens if bypassed; if routed, only body of selected skills (0 routing tokens)
+            # Taxonomy: 0 tokens if bypassed; if routed, selected bodies + Level-2 runner-up recovery cards
+            if actual_gate and selected_names:
+                body_tok = sum(self.skill_body_tokens.get(name, 500) for name in selected_names)
+                recovery_names = self._select_recovery_cards(res, selected_names)
+                l2_tok = sum(self.skill_summary_tokens.get(name, 90) for name in recovery_names)
+                tax_tok = body_tok + l2_tok
+                taxonomy_body_tokens += body_tok
+                taxonomy_level2_recovery_tokens += l2_tok
+                progressive_routed_only_tokens += prog_tokens
+                taxonomy_routed_only_tokens += tax_tok
+            else:
+                tax_tok = 0
+            taxonomy_total_tokens += tax_tok
+
+            # 3. Routing Quality Metrics (for queries expected to be routed)
+            p_lenient = 1.0 if not expected_gate and not actual_gate else 0.0
+            p_strict = 1.0 if not expected_gate and not actual_gate else 0.0
+            r = 1.0 if not expected_gate and not actual_gate else 0.0
+            query_mrr = 0.0
+
+            if expected_gate:
                 if actual_gate and selected_names:
-                    tax_tokens = sum(self.skill_body_tokens.get(name, 500) for name in selected_names)
-                else:
-                    tax_tokens = 0
-                taxonomy_total_tokens += tax_tokens
+                    routed_queries += 1
 
-                # 3. Routing Quality Metrics (for queries expected to be routed)
-                p_lenient = 1.0 if not expected_gate and not actual_gate else 0.0
-                p_strict = 1.0 if not expected_gate and not actual_gate else 0.0
-                r = 1.0 if not expected_gate and not actual_gate else 0.0
-                query_mrr = 0.0
+                    # Lenient Precision (expected or acceptable fallbacks)
+                    valid_hits = sum(1 for s in selected_names if s in valid_targets)
+                    p_lenient = valid_hits / len(selected_names)
+                    precision_sum += p_lenient
 
-                if expected_gate:
-                    if actual_gate and selected_names:
-                        routed_queries += 1
+                    # Strict Precision (expected skills only)
+                    strict_hits = sum(1 for s in selected_names if s in expected_skills)
+                    p_strict = strict_hits / len(selected_names)
+                    strict_precision_sum += p_strict
 
-                        # Lenient Precision (expected or acceptable fallbacks)
-                        valid_hits = sum(1 for s in selected_names if s in valid_targets)
-                        p_lenient = valid_hits / len(selected_names)
-                        precision_sum += p_lenient
-
-                        # Strict Precision (expected skills only)
-                        strict_hits = sum(1 for s in selected_names if s in expected_skills)
-                        p_strict = strict_hits / len(selected_names)
-                        strict_precision_sum += p_strict
-
-                        # Recall (proportion of expected target skills captured in selected_names)
-                        if expected_skills:
-                            selected_set = set(selected_names)
-                            captured = len(selected_set & valid_targets)
-                            r = min(1.0, captured / len(expected_skills))
-                            recall_sum += r
-                            strict_captured = len(selected_set & expected_skills)
-                            strict_recall_sum += min(1.0, strict_captured / len(expected_skills))
-
-                            primary_cand = res.primary_skill or selected_names[0]
-                            if primary_cand in expected_skills:
-                                strict_top1_hits += 1
-                            ordered_pod = [primary_cand] + [s for s in selected_names if s != primary_cand]
-                            for idx_pod, cand_pod in enumerate(ordered_pod, start=1):
-                                if cand_pod in expected_skills:
-                                    strict_mrr_sum += 1.0 / idx_pod
-                                    break
-
-                        # Over-dispatch: selected more skills than valid targets matched (extraneous skills dispatched)
-                        if any(s not in valid_targets for s in selected_names) and len(selected_names) > len(expected_skills):
-                            over_dispatch_count += 1
-                    elif actual_gate and not selected_names:
-                        # Routed but no skills selected
-                        routed_queries += 1
-
-                    # MRR: Check rank of first relevant skill across candidate scores
+                    # Recall (proportion of expected target skills captured in selected_names)
                     if expected_skills:
-                        mrr_count += 1
-                        # Candidate ranking: selected skills first, followed by scored candidates in score-descending order
-                        scored_candidates = sorted(
-                            res.skill_scores.keys(),
-                            key=lambda k: res.skill_scores[k].final_score,
-                            reverse=True,
-                        )
-                        ranked_candidates = selected_names + [
-                            k for k in scored_candidates if k not in selected_names
-                        ]
-                        for rank_idx, candidate in enumerate(ranked_candidates, start=1):
-                            if candidate in valid_targets:
-                                query_mrr = 1.0 / rank_idx
-                                mrr_sum += query_mrr
+                        selected_set = set(selected_names)
+                        captured = len(selected_set & valid_targets)
+                        r = min(1.0, captured / len(expected_skills))
+                        recall_sum += r
+                        strict_captured = len(selected_set & expected_skills)
+                        strict_recall_sum += min(1.0, strict_captured / len(expected_skills))
+
+                        primary_cand = res.primary_skill or selected_names[0]
+                        if primary_cand in expected_skills:
+                            strict_top1_hits += 1
+                        ordered_pod = [primary_cand] + [s for s in selected_names if s != primary_cand]
+                        for idx_pod, cand_pod in enumerate(ordered_pod, start=1):
+                            if cand_pod in expected_skills:
+                                strict_mrr_sum += 1.0 / idx_pod
                                 break
 
-                query_details.append({
-                    "prompt": prompt,
-                    "expected_gate": expected_gate,
-                    "actual_gate": actual_gate,
-                    "expected_skills": list(expected_skills),
-                    "selected_skills": selected_names,
-                    "precision": round(p_lenient, 3),
-                    "recall": round(r, 3),
-                    "mrr": round(query_mrr, 3),
-                    "latency_ms": round(duration_ms, 3),
-                })
-        finally:
-            telemetry.persist = prev_persist
+                    # Over-dispatch: selected more skills than valid targets matched (extraneous skills dispatched)
+                    if any(s not in valid_targets for s in selected_names) and len(selected_names) > len(expected_skills):
+                        over_dispatch_count += 1
+                elif actual_gate and not selected_names:
+                    # Routed but no skills selected
+                    routed_queries += 1
+
+                # MRR: Check rank of first relevant skill across candidate scores
+                if expected_skills:
+                    mrr_count += 1
+                    # Candidate ranking: selected skills first, followed by scored candidates in score-descending order
+                    scored_candidates = sorted(
+                        res.skill_scores.keys(),
+                        key=lambda k: res.skill_scores[k].final_score,
+                        reverse=True,
+                    )
+                    ranked_candidates = selected_names + [
+                        k for k in scored_candidates if k not in selected_names
+                    ]
+                    for rank_idx, candidate in enumerate(ranked_candidates, start=1):
+                        if candidate in valid_targets:
+                            query_mrr = 1.0 / rank_idx
+                            mrr_sum += query_mrr
+                            break
+
+            query_details.append({
+                "prompt": prompt,
+                "expected_gate": expected_gate,
+                "actual_gate": actual_gate,
+                "expected_skills": list(expected_skills),
+                "primary_skill": res.primary_skill or (selected_names[0] if selected_names else None),
+                "selected_skills": selected_names,
+                "precision": round(p_lenient, 3),
+                "recall": round(r, 3),
+                "mrr": round(query_mrr, 3),
+                "latency_ms": round(duration_ms, 3),
+            })
 
         # Aggregation
         gate_accuracy = gate_correct / total_prompts if total_prompts > 0 else 0.0
@@ -350,6 +402,21 @@ class BenchmarkRunner:
             if progressive_total_tokens > 0
             else 0.0
         )
+        prog_vs_naive_pct = (
+            ((naive_total_tokens - progressive_total_tokens) / naive_total_tokens * 100.0)
+            if naive_total_tokens > 0
+            else 0.0
+        )
+        savings_vs_prog_routed_only = (
+            ((progressive_routed_only_tokens - taxonomy_routed_only_tokens) / progressive_routed_only_tokens * 100.0)
+            if progressive_routed_only_tokens > 0
+            else 0.0
+        )
+        avg_summary_card_tokens = (
+            self.total_catalog_summary_tokens / len(self.indexer.all_skills)
+            if self.indexer.all_skills
+            else 0.0
+        )
 
         sorted_latencies = sorted(latencies)
         p50 = sorted_latencies[int(len(sorted_latencies) * 0.50)] if sorted_latencies else 0.0
@@ -360,9 +427,14 @@ class BenchmarkRunner:
         baseline_comparison = {
             "naive_total_tokens": naive_total_tokens,
             "progressive_total_tokens": progressive_total_tokens,
+            "progressive_summary_tokens_per_skill_avg": round(avg_summary_card_tokens, 1),
+            "progressive_vs_naive_savings_pct": round(prog_vs_naive_pct, 2),
+            "taxonomy_body_tokens": taxonomy_body_tokens,
+            "taxonomy_level2_recovery_tokens": taxonomy_level2_recovery_tokens,
             "taxonomy_total_tokens": taxonomy_total_tokens,
             "savings_vs_naive_pct": round(savings_vs_naive, 2),
             "savings_vs_progressive_pct": round(savings_vs_progressive, 2),
+            "savings_vs_progressive_routed_only_pct": round(savings_vs_prog_routed_only, 2),
         }
 
         return BenchmarkResult(

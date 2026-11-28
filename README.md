@@ -2,25 +2,25 @@
 
 A high-performance, deterministic skill taxonomy indexer, gated lifecycle dispatcher, and complementary pod assembler for AI agent workspaces (such as Claude Code, Cursor, MCP, OpenAI, and Google Antigravity).
 
-Designed to manage **100+ to 5,000+ skills** without context window bloat, token taxes, or single-point-of-failure routing.
+Designed to manage **100+ to 5,000+ skills** without context window bloat, LLM routing token taxes, or single-point-of-failure routing. Uses a single lightweight runtime dependency (`pyyaml>=6.0`) with zero external vector DB, embedding, or LLM API calls.
 
 ---
 
 ## Key Highlights
 
 - **Sub-Millisecond Gate ($< 0.05\text{ ms}$)**: Evaluates prompts in pure Python regex and word boundaries to bypass casual chat, greetings, and single-line typo fixes without touching an LLM.
-- **Zero Routing Token Tax**: Deterministic routing consumes 0 LLM tokens (\$0.00). Selected Level-3 skill bodies load on-demand, achieving a **92.75% net context reduction** vs. naive full-catalog injection.
+- **Zero LLM Routing Tokens**: Deterministic routing consumes 0 LLM tokens (\$0.00). Including selected Level-3 bodies plus up to 3 Level-2 runner-up recovery cards, live benchmarks show **72.27% token savings vs. Progressive Discovery** across the 163-prompt dataset (**63.49%** on routed-only prompts) and **93.26% vs. Naive full-catalog injection**.
 - **Zero Drift (Single Source of Truth)**: Auto-indexes category, tags, requirements, and conflict metadata directly from `SKILL.md` YAML frontmatter. No hand-maintained JSON registries to fall out of sync.
 - **$O(1)$ In-Memory Cache with Composite Manifest Invalidation**: Fast disk scans check file modification times before reading, with composite manifest tokens detecting edits inside monorepo packages.
-- **Genuine BM25F Scoring & Code-Aware Tokenization**: Field-weighted Robertson-Spärck Jones IDF, length normalization, term frequency saturation, technical stem protection (`postgres`, `kubernetes`, `solidity`), and candidate pruning.
-- **DAG Topological Ordering & Kahn's Algorithm**: Dynamically resolves transitive prerequisites ($A \to B \to C$), detects cyclic dependencies, and orders prerequisite instructions strictly ahead of dependents.
-- **Single-Authority Category Locking**: Enforces exclusive visual and design authorities (`ui.marketing`, `ui.product`, `ui.cleanup`, `ui.design`). When one visual authority is selected, competing authorities are immediately locked out.
-- **User Taste Profiles & Deterministic Personalization**: Two-tier hierarchical preference engine (workspace `.taxonomy/taste.json` over user `~/.gemini/taxonomy/taste.json`) with bounded bias ($\pm 3.0$ points), Quality Sentry immunity (`engineering-quality-gate`, `independent-jury`), and explicit `--force` override escape hatch.
-- **Complementary Pod Pairing (The Triad Architecture)**: High-level human briefs never stop at 1 isolated skill. The dispatcher recruits complementary, cross-functional partners to form balanced 2–3 skill pods (**Domain Lead + Implementation Engineering + Verification QA**). Micro-tasks (Tier 1) remain strictly capped at 1 skill without padding.
+- **Genuine BM25F Scoring & Code-Aware Tokenization**: Field-weighted Robertson-Spärck Jones IDF, length normalization, term frequency saturation, generic role noun suppression, technical stem protection (`postgres`, `kubernetes`, `solidity`), optional workspace context enrichment (`--files`, `--error`, `git_diff`), and catalog-scaled abstention thresholds.
+- **DAG Topological Ordering & Kahn's Algorithm**: Dynamically resolves transitive prerequisites ($A \to B \to C$), detects cyclic dependencies, preserves pre-DAG `primary_skill` attribution, and orders prerequisite instructions strictly ahead of dependents.
+- **Single-Authority Category Locking**: Enforces exclusive visual and design authorities (`ui.marketing`, `ui.product`, `ui.cleanup`, `ui.taste`, `ui.design`). When one visual authority is selected, competing authorities are immediately locked out.
+- **User Taste Profiles & Deterministic Personalization**: Two-tier hierarchical preference engine (workspace `.taxonomy/taste.json` over user `~/.gemini/taxonomy/taste.json`) with bounded bias ($\pm 3.0$ points), Quality Sentry immunity (`engineering-quality-gate`, `independent-jury`), repo-local self-promotion protection, and explicit `--force` override escape hatch.
+- **Complementary Pod Pairing (The Triad Architecture)**: High-level human briefs never stop at 1 isolated skill. The dispatcher recruits complementary, cross-functional partners to form balanced pods (`1–3` skills by default, scaling up to `5` at `100+` skills via `compute_dynamic_budget()`): **Domain Lead + Implementation Engineering + Verification QA**. Micro-tasks (Tier 1) remain strictly capped at 1 skill without padding.
 - **Monorepo-Aware Project Fingerprinting**: Scans directory ancestry to true `.git` root or monorepo workspace markers (`pnpm-workspace.yaml`, `turbo.json`, `Cargo.toml`), detecting full-stack repositories and converting hard UI suppression to soft suppression on polyglot briefs.
-- **Outcome-Based Empirical Efficacy Telemetry**: Measures physical repository mutations (Commit Win +1.0, Retain +0.5, Discard Loss -2.0, Tests $\pm 1.0$, Advisory +0.75) with bounded sigmoid bias ($\pm 1.5$), Bayesian $\text{Beta}(2, 2)$ prior shrinkage, and recency time decay.
+- **Outcome-Based Empirical Efficacy Telemetry & Process-Safe Persistence**: Measures physical repository mutations (Commit Win +1.0, Retain +0.5, Discard Loss -2.0, Tests $\pm 1.0$, Advisory +0.75) with bounded sigmoid bias ($\pm 1.5$), Bayesian $\text{Beta}(2, 2)$ prior shrinkage, and 30-day recency time decay, protected by cross-process OS file locks (`fcntl.flock` / `msvcrt.locking`).
 - **Universal Agent Framework Adapters**: Built-in formatters for Claude Code, Cursor/Windsurf, MCP Tool Router, OpenAI/Anthropic schemas, and Antigravity with 3-tier Progressive Disclosure (Levels 1, 2, 3).
-- **Hardened Web Workbench**: Local loopback server bound to `127.0.0.1` with DNS rebinding host protection, strict loopback CORS, 256 KB payload caps, and YAML entity expansion bomb defense.
+- **SHA-256 Trust Pinning & Hardened Web Workbench**: Filesystem-enforced trust ceilings (`community` < `workspace` < `user` < `builtin`), `taxonomy trust` SHA-256 content-hash approval store, and a local loopback workbench (`127.0.0.1`) with DNS rebinding host checks, strict `Origin` validation on all `POST` endpoints, 256 KB payload caps, and YAML entity-expansion bomb defense.
 - **Fail-Open Resilience**: Gracefully handles missing files, malformed YAML, or unclassified skills without interrupting agent workflows.
 
 ---
@@ -125,7 +125,7 @@ Inspect skills at 3 distinct token-efficiency disclosure tiers:
 
 ```bash
 taxonomy inspect engineering-quality-gate --level 1  # Level 1: 0-token name/pointer
-taxonomy inspect engineering-quality-gate --level 2  # Level 2: ~50-token summary card
+taxonomy inspect engineering-quality-gate --level 2  # Level 2: ~93-token summary card
 taxonomy inspect engineering-quality-gate --level 3  # Level 3: Full instructions
 ```
 
@@ -164,7 +164,7 @@ result = dispatch_prompt("Build and design a clean marketing portfolio page")
 
 if result.gate.should_route:
     for skill in result.selected_skills:
-        print(f"Injecting: {skill.name} [{skill.category}] (Score: {result.scores[skill.name]:.2f})")
+        print(f"Injecting: {skill.name} [{skill.category}] (Score: {result.skill_scores[skill.name].final_score:.2f})")
 else:
     print(f"Bypassed routing ({result.gate.reason})")
 
@@ -230,7 +230,7 @@ User Prompt
 └─────────────────────────────────────┬─────────────────────────────────────┘
                                       │
                                       ▼
-                           Ranked Pod (1–3 Skills)
+                     Ranked Pod (1–3 Skills; up to 5 at 100+ skills)
                                       │
                                       ▼
                     Progressive Disclosure Context Builder
@@ -242,76 +242,74 @@ User Prompt
 
 ## Empirical Benchmark & Accuracy Results
 
-Evaluated across our 130-prompt gold-standard evaluation dataset and 27 domain skills (`taxonomy benchmark`):
+Evaluated hermetically across **163 author-constructed labeled prompts** (**113** routed + **50** negative casual/bypass prompts) and **27 domain skills** (`taxonomy benchmark`, with `taste`, `efficacy`, and `telemetry` isolated):
 
 | Metric | Measured Result | Benchmark Target | Status |
 | :--- | :--- | :--- | :--- |
-| **Gate Classification Accuracy** | **100.00%** (130 / 130) | $\ge 95.0\%$ | **PASS** |
-| **False Bypass Rate** | **0.00%** (0 / 113) | $\le 2.0\%$ | **PASS** |
-| **False Trigger Rate** | **0.00%** (0 / 17) | $\le 2.0\%$ | **PASS** |
-| **Recall@K** | **100.00%** | $\ge 90.0\%$ | **PASS** |
-| **Mean Reciprocal Rank (MRR)** | **0.9513** | $\ge 0.85$ | **PASS** |
-| **Precision@K (Lenient)** | **76.99%** | $\ge 70.0\%$ | **PASS** |
-| **Precision@K (Strict Primary-Only)** | **46.76%** | Informational | **Documented (Multi-Skill Pod $K \le 3$)** |
-| **Over-Dispatch Rate** | **48.67%** (55 / 113) | Informational | **Documented (Secondary Specialists in Pod)** |
-| **Net Token Savings vs. Naive** | **92.75%** | $\ge 80.0\%$ | **PASS (123k vs 1.70M tokens)** |
-| **Net Token Savings vs. Progressive** | **72.59%** | $\ge 50.0\%$ | **PASS (123k vs 451k tokens)** |
+| **Strict Top-1 Accuracy** | **69.03%** | Strict Pre-DAG Lead | **Measured Baseline (113 routed)** |
+| **Strict Precision@K** | **52.06%** | Strict Pod Precision | **Measured Baseline (K <= 3)** |
+| **Strict Recall@K** | **86.73%** | Strict Coverage | **Measured Baseline (K <= 3)** |
+| **Strict MRR (In-Pod)** | **0.7714** | Strict Rank | **Measured Baseline** |
+| **Over-Dispatch Rate** | **39.82%** (45 / 113) | Extraneous Secondary | **Measured Baseline (Down from 48.67%)** |
+| **Gate Classification Accuracy** | **100.00%** (163 / 163) | $\ge 95.0\%$ | **PASS** |
+| **False Bypass Rate** | **0.00%** (0 / 113) | $\le 5.0\%$ | **PASS** |
+| **False Trigger Rate** | **0.00%** (0 / 50) | $\le 5.0\%$ | **PASS** |
+| **Precision@K (Lenient)** | **81.71%** | $\ge 70.0\%$ | **PASS (Includes Acceptable Fallbacks)** |
+| **Recall@K (Lenient)** | **100.00%** | $\ge 85.0\%$ | **PASS (Includes Acceptable Fallbacks)** |
+| **Mean Reciprocal Rank (Lenient MRR)** | **0.9543** | $\ge 0.85$ | **PASS** |
+| **Net Token Savings vs. Progressive (All Prompts)** | **72.27%** | $\ge 65.0\%$ | **PASS (144,270 vs. 520,248 tokens)** |
+| **Net Token Savings vs. Progressive (Routed Only)** | **63.49%** | Informational | **Includes 112,585 body + 31,685 Level-2 tokens** |
+| **Net Token Savings vs. Naive All-Skills** | **93.26%** | $\ge 85.0\%$ | **PASS (144,270 vs. 2,139,375 tokens)** |
 
-### Latency Across Scale ($N=8$ to $N=5,000$ Skills)
+- *Progressive Discovery Baseline Reference*: Summary headers across the 27-skill catalog average **92.6 tokens per card**, achieving **75.68%** savings vs. Naive full-catalog injection on its own.
+- *Near-Duplicate Stress Suite* ([near_duplicate_dataset.json](benchmarks/near_duplicate_dataset.json) across 12 overlapping skills in 6 sibling pairs): **94.44% Strict Top-1 Accuracy**, **100.00% Strict Precision@K**, **94.44% Strict Recall@K**, **0.00% Over-Dispatch Rate**, **0.00% False Trigger Rate**, **5.56% False Bypass Rate** (`95.83%` Gate Accuracy).
+- *Abstention & Threshold Defaults*: Default `min_confidence_threshold = 3.00` at $N=8..27$, scaling logarithmically to `3.72` at $N=100$, `4.99` at $N=1,000$, and `5.87` at $N=5,000$ via `compute_abstention_threshold()`.
 
-Tested on local hardware under high-concurrency scale fuzzing (`tests/test_scale_benchmark.py`):
+### Latency Reality (In-Process vs. Hook vs. Cold Subprocess)
 
-| Catalog Size ($N$) | Resolution Avg | Resolution p50 | Resolution p95 | Resolution p99 | Peak RAM |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **$N = 8$ (Base)** | 0.17 ms | 0.16 ms | 0.22 ms | 0.28 ms | 0.01 MB |
-| **$N = 27$ (Domain Benchmark)** | 0.52 ms | 0.45 ms | 1.06 ms | 1.31 ms | 0.03 MB |
-| **$N = 100$ (Team Catalog)** | 0.41 ms | 0.38 ms | 0.62 ms | 0.85 ms | 0.05 MB |
-| **$N = 1,000$ (Enterprise)** | 3.32 ms | 3.10 ms | 4.85 ms | 5.90 ms | 0.32 MB |
-| **$N = 2,500$ (Large Enterprise)** | 8.49 ms | 8.12 ms | 11.40 ms | 13.80 ms | 0.76 MB |
-| **$N = 5,000$ (Max Scale)** | 0.90 ms | 0.82 ms | 1.05 ms | 1.45 ms | 1.51 MB |
-| **Compound Gate Latency** | **0.038 ms** | 0.032 ms | 0.048 ms | 0.065 ms | < 0.005 MB |
+- **Local In-Process (`SkillResolver.resolve`)**: **`0.127 ms` p50 / `0.290 ms` p95** on the 163-prompt benchmark ($N=27$); synthetic scale fuzzing (`tests/test_scale_benchmark.py`) stays sub-15 ms on common workloads and **~15–20 ms worst-case** on common-term dense queries at $N=5,000$.
+- **Disk-Persisting Hook (`dispatch_prompt`)**: ~`29 ms` when flushing cross-process locked usage/telemetry state to disk.
+- **Cold CLI Subprocess (`python -m taxonomy.cli hook`)**: ~`350 ms` end-to-end due to Python interpreter startup and YAML import overhead.
 
 ---
 
 ## Registered CLI Subcommands
 
-The CLI registers **17 subcommands** (16 core commands plus the `workbench` alias for `ui`) under `taxonomy`:
+The CLI registers **18 subcommands** (17 core commands plus the `workbench` alias for `ui`) under `taxonomy`:
 
 | Subcommand | Description |
 | :--- | :--- |
 | `fingerprint` | Inspect and auto-detect project tech stack and monorepo workspace alignments |
-| `resolve` | Resolve ranked skill pod for a prompt with optional attribution recording |
+| `resolve` | Resolve ranked skill pod for a prompt with optional context (`--files`, `--error`) |
 | `explain` | Explain gate triage, scoring breakdown, and candidate confidence margins |
 | `taste` | Manage user and workspace taste profiles, avoid list, and custom weights |
 | `list` | List all skills organized by hierarchical taxonomy category |
-| `check` | Verify frontmatter syntax, required fields, and acyclic dependencies |
+| `check` | Verify frontmatter syntax, acyclic dependencies, security findings, and hash pinning |
+| `trust` | Manage SHA-256 content-hash skill approvals (`status`, `list`, `approve`, `revoke`) |
 | `doctor` | Deep diagnostic inspection, orphan cleanup, and frontmatter self-healing |
 | `stats` | Display persistent SRE latency benchmarks, query counters, and percentiles |
 | `hook` | Format skill dispatch for external agent frameworks (Claude, Cursor, MCP, OpenAI, Antigravity) |
 | `override` | Record developer override of predicted skills in persistent telemetry |
 | `efficacy` | Empirical zero-token efficacy telemetry and physical Git attribution leaderboard |
-| `inspect` | Progressive disclosure inspection (Level 1: pointer, Level 2: card, Level 3: full instructions) |
+| `inspect` | Progressive disclosure inspection (Level 1: pointer, Level 2: ~93-token card, Level 3: full instructions) |
 | `overlap` | Scan for redundant or overlapping skills using Jaccard tag and text similarity |
 | `unused` | Audit unpicked, stale, or zero-hit skills |
 | `ui` | Launch the local web workbench dark-mode dashboard |
 | `workbench` | Official alias for `ui`: launch the local web workbench dashboard |
-| `benchmark` | Run accuracy, MRR, and context token savings benchmark across labeled dataset |
+| `benchmark` | Run strict and lenient accuracy, MRR, and Level-2-inclusive token savings benchmark |
 
 ---
 
 ## Test Suite
 
-Run the full evaluation suite across all 217 hermetic unit, security, DAG, telemetry, adapter, and scale tests:
+Run the full evaluation suite across all **247** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, and scale tests:
 
 ```bash
 pytest -v
 ```
 
-100% passing across 12 GitHub Actions CI matrix jobs (`ubuntu-latest`, `windows-latest`, `macos-latest` across Python 3.10, 3.11, 3.12, 3.13).
-
 ---
 
 ## License
 
-This project is open-source software licensed under the [MIT License](LICENSE).  
-The embedded typography (Satoshi) is licensed under the [Indian Type Foundry Free Font License (FFL)](src/taxonomy/web/fonts/Satoshi-LICENSE.txt).
+This project is open-source software licensed under the [MIT License](LICENSE).

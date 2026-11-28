@@ -1694,5 +1694,302 @@
       "engineering-quality-gate",
       "development-director"
     ]
+  },
+  {
+    "id": "cas-016",
+    "prompt": "Got it",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-017",
+    "prompt": "See ya tomorrow!",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-018",
+    "prompt": "Thank you so much for explaining that clearly",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-019",
+    "prompt": "Okay",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-020",
+    "prompt": "Nevermind, I figured it out myself",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-021",
+    "prompt": "What time is it right now?",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-022",
+    "prompt": "Can you recommend a good book on ancient Roman history?",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-023",
+    "prompt": "What is the population of Tokyo?",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-024",
+    "prompt": "What is the chemical formula of table salt?",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-025",
+    "prompt": "Good afternoon!",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-026",
+    "prompt": "Explain how the TCP three-way handshake establishes a connection",
+    "category": "mentorship",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-027",
+    "prompt": "Explain why immutable objects simplify concurrent programs",
+    "category": "mentorship",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-028",
+    "prompt": "What is the difference between a process and a thread?",
+    "category": "mentorship",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-029",
+    "prompt": "What is the definition of idempotency in HTTP methods?",
+    "category": "mentorship",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-030",
+    "prompt": "What does this snippet do: sorted(items, key=lambda x: x[1])",
+    "category": "mentorship",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-031",
+    "prompt": "What is the origin of the term rubber duck debugging?",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-032",
+    "prompt": "Explain what a B-tree index is in relational databases",
+    "category": "mentorship",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-033",
+    "prompt": "How do I build a better morning workout routine?",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-034",
+    "prompt": "I want to create a grocery list for Sunday dinner",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-035",
+    "prompt": "Can you write a short birthday poem for my brother?",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-036",
+    "prompt": "Help me design a simple sandwich for a road trip",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-037",
+    "prompt": "Implement a birthday recipe for chocolate chip pancakes",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-038",
+    "prompt": "Good evening, ready for the weekend?",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-039",
+    "prompt": "What is your favorite feature in classic literature?",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-040",
+    "prompt": "Translate where is the train station into Spanish",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-041",
+    "prompt": "Sure, go ahead",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-042",
+    "prompt": "Thanks!",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "cas-043",
+    "prompt": "Create a funny pun about coffee mugs",
+    "category": "casual",
+    "expected_gate": false,
+    "expected_tier": 0,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "amb-011",
+    "prompt": "Fix the typo in README installation command",
+    "category": "quickfix",
+    "expected_gate": false,
+    "expected_tier": 1,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "amb-012",
+    "prompt": "Rename the variable foo to user_count in utils.py",
+    "category": "quickfix",
+    "expected_gate": false,
+    "expected_tier": 1,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "amb-013",
+    "prompt": "Add a console.log statement to inspect payload",
+    "category": "quickfix",
+    "expected_gate": false,
+    "expected_tier": 1,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "amb-014",
+    "prompt": "Update the import path for Button in Header.tsx",
+    "category": "quickfix",
+    "expected_gate": false,
+    "expected_tier": 1,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
+  },
+  {
+    "id": "amb-015",
+    "prompt": "Bump the version in pyproject.toml to 0.1.1",
+    "category": "quickfix",
+    "expected_gate": false,
+    "expected_tier": 1,
+    "expected_skills": [],
+    "acceptable_fallbacks": []
   }
 ]

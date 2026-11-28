@@ -24,7 +24,7 @@ CASUAL_PREFIXES = (
 
 # Metaphoric or casual phrases that contain engineering words but should NOT trigger heavy routing (Tier 0)
 CASUAL_METAPHOR_PATTERNS = [
-    re.compile(r"\b(?:build|scaffold|implement|create|design|make) (?:a|an) (?:\w+ )*(?:habit|analogy|metaphor|relationship|bridge|sandwich|poem|song|story|joke|pun|prank|meme|grocery list|birthday card|recipe|workout)\b", re.I),
+    re.compile(r"\b(?:build|scaffold|implement|create|design|make) (?:a|an) (?:\w+ ){0,5}(?:habit|analogy|metaphor|relationship|bridge|sandwich|poem|song|story|joke|pun|prank|meme|grocery list|birthday card|recipe|workout)\b", re.I),
     re.compile(r"\b(?:what is|favorite) feature\b", re.I),
 ]
 
@@ -93,6 +93,12 @@ DOMAIN_PATTERNS = [
     re.compile(r"\b(?:git|pull-request|commit|branch|rebase|ci/cd|github actions|workflow)\b", re.I),
 ]
 
+# Single pre-compiled alternation matching DOMAIN_PATTERNS in one pass (keeps 2048-char gating sub-millisecond)
+_COMBINED_DOMAIN_PATTERN = re.compile(
+    "|".join(f"(?:{p.pattern})" for p in DOMAIN_PATTERNS),
+    re.I,
+)
+
 # Unambiguous engineering action verbs that signify technical work standalone
 STRONG_ENGINEERING_VERBS = frozenset({
     "scaffold", "refactor", "architect", "audit", "optimize", "profile",
@@ -142,10 +148,11 @@ class CompoundGate:
         else:
             self._semantic_fallback = None
 
-    def evaluate(self, prompt: str) -> GateResult:
+    def evaluate(self, prompt: str, record_telemetry: bool = True) -> GateResult:
         result = self._evaluate_internal(prompt)
-        from taxonomy.telemetry import telemetry
-        telemetry.record_gate(result.tier, result.should_route, result.latency_ms, result.reason)
+        if record_telemetry:
+            from taxonomy.telemetry import telemetry
+            telemetry.record_gate(result.tier, result.should_route, result.latency_ms, result.reason)
         return result
 
     def _evaluate_internal(self, prompt: str) -> GateResult:
@@ -199,11 +206,7 @@ class CompoundGate:
                     )
 
         # 6. Domain Engineering Pattern match (Tier 2 or 3)
-        matched_domain = False
-        for pat in DOMAIN_PATTERNS:
-            if pat.search(capped):
-                matched_domain = True
-                break
+        matched_domain = bool(_COMBINED_DOMAIN_PATTERN.search(capped))
 
         # Check action verbs and technical context tokens (ISS-12: preserving 2-letter tokens like 'ui', 'db', 'qa', 'go')
         raw_tokens = re.findall(r"\b[a-z0-9_.-]{2,30}\b", lower)

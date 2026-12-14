@@ -1282,10 +1282,9 @@
         const nameSpaced = nameLower.replace(/-/g, ' ');
         const directNameMatch = promptWords.has(nameLower) || lower.includes(nameSpaced);
 
-        if (suppressUi && !directNameMatch) {
-          if (s.category.startsWith('ui.') || s.category.startsWith('frontend.') || s.category === 'quality.animation') {
-            continue;
-          }
+        const isUiSkill = s.category.startsWith('ui.') || s.category.startsWith('frontend.') || s.category === 'quality.animation';
+        if (suppressUi && !directNameMatch && isUiSkill) {
+          continue;
         }
 
         if (AGY_META_CATEGORIES.has(s.category) && !hasAgyMeta && !directNameMatch) {
@@ -1349,7 +1348,7 @@
 
         if (hits === 0) {
           const isBackendSkill = s.category.startsWith('backend.') || s.category.startsWith('db.') || s.category.startsWith('api.');
-          const domainAligned = (isUiSkill && matchedUi.length > 0 && !suppressUi) || (isBackendSkill && matchedBackend.length > 0);
+          const domainAligned = (isUiSkill && matchedUiSignals.length > 0 && !suppressUi) || (isBackendSkill && matchedBackendSignals.length > 0);
           if (domainAligned && computeTasteBias(s) > 0.0) {
             score += 2.0;
             hits += 1;
@@ -1540,18 +1539,15 @@
         container.innerHTML = selected.map((item, idx) => {
           const roleLabel = idx === 0 ? 'Lead Specialist' : (idx === 1 ? 'Engineering Partner' : (idx === 2 ? 'Verification QA' : 'Domain Specialist'));
           const tb = item.tasteBias !== undefined ? item.tasteBias : computeTasteBias(item.skill);
-          const tbBadge = tb !== 0 ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono ${tb > 0 ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-300 border border-rose-500/20'}">Taste: ${tb > 0 ? '+' : ''}${tb.toFixed(1)}</span>` : '';
+          const tbBadge = tb !== 0 ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono shrink-0 ${tb > 0 ? 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-300 border border-rose-500/20'}">Taste: ${tb > 0 ? '+' : ''}${tb.toFixed(1)}</span>` : '';
           return `
-          <div class="p-4 sm:p-5 rounded-xl solid-well hover:border-[#263347] transition-all space-y-3">
+          <div class="p-4 sm:p-5 rounded-xl solid-well hover:border-[#263347] transition-all space-y-2.5">
             <div class="flex items-center justify-between gap-3">
               <div class="flex items-center gap-2.5 min-w-0">
                 <span class="w-6 h-6 rounded-lg bg-[#131b28] border border-[#202c3e] text-slate-200 text-xs flex items-center justify-center font-mono shrink-0">
                   ${idx + 1}
                 </span>
-                <span class="text-sm text-white truncate">${item.name}</span>
-                <span class="px-2.5 py-0.5 rounded-md text-[11px] font-mono bg-[#111724] text-slate-300 border border-[#1e283a] shrink-0">${item.skill.category}</span>
-                <span class="px-2 py-0.5 rounded text-[10px] font-mono bg-[#0c121d] text-slate-400 border border-[#182333] shrink-0">${roleLabel}</span>
-                ${tbBadge}
+                <span class="text-sm font-semibold text-white truncate">${item.name}</span>
               </div>
               <div class="flex items-center gap-3 shrink-0">
                 <span class="text-[11px] text-slate-400 font-mono">Score: ${item.score.toFixed(1)} &bull; P:${item.skill.priority}</span>
@@ -1559,6 +1555,11 @@
                   Inspect
                 </button>
               </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5 pl-8">
+              <span class="px-2.5 py-0.5 rounded-md text-[11px] font-mono bg-[#111724] text-slate-300 border border-[#1e283a] shrink-0">${item.skill.category}</span>
+              <span class="px-2 py-0.5 rounded text-[10px] font-mono bg-[#0c121d] text-slate-400 border border-[#182333] shrink-0">${roleLabel}</span>
+              ${tbBadge}
             </div>
             <p class="text-xs text-slate-300 leading-relaxed font-sans">${smartTruncate(item.skill.description, 175)}</p>
             <div class="flex flex-wrap gap-1.5 pt-0.5">

@@ -81,7 +81,7 @@ def test_skill_indexer_disambiguates_plugin_name_collisions(tmp_path: Path, monk
     monkeypatch.setattr("taxonomy.indexer.DEFAULT_SKILL_ROOTS", [global_root, tmp_path / "agents", tmp_path / "builtin"])
     monkeypatch.setattr("taxonomy.indexer.DEFAULT_SKILLS_CONFIG_PATH", tmp_path / "missing_skills.json")
 
-    indexer = SkillIndexer(plugins_dir=plugins_dir, config_json_path=cfg_path)
+    indexer = SkillIndexer(plugins_dir=plugins_dir, config_json_path=cfg_path, pool_dir=tmp_path / "empty_pool")
     skills = indexer.scan()
 
     assert "review" in skills
@@ -133,7 +133,7 @@ def test_antigravity_hook_adapter_byte_cap_and_bypass(tmp_path: Path) -> None:
     out_obj = json.loads(adapter.format_output(payload))
     msg = out_obj["injectSteps"][0]["systemMessage"]["systemMessage"]
 
-    assert len(msg.encode("utf-8")) <= 16500
+    assert len(msg.encode("utf-8")) <= 10000
     assert "Run small steps." in msg
     assert "Read full runbook before acting" in msg
     assert "XXXXXXXX" not in msg
@@ -206,3 +206,53 @@ def test_antigravity_hook_dedup_slash_and_fail_open(tmp_path: Path, monkeypatch)
     )
     assert proc.returncode == 0
     assert json.loads(proc.stdout.strip()) == {}
+
+
+def test_load_pool_skill_roots_and_shortlist_adapter(tmp_path: Path) -> None:
+    from taxonomy.indexer import load_pool_skill_roots
+
+    pool_dir = tmp_path / "pool"
+    pool_dir.mkdir()
+
+    _write_skill(pool_dir / "gstack" / "skills", "gstack-review", "gstack-review", "Review branch diffs.")
+    (pool_dir / "gstack" / "pool.json").write_text('{"name": "gstack"}\n', encoding="utf-8")
+
+    _write_skill(pool_dir / "disabled-pack" / "skills", "skip-me", "skip-me", "Should be skipped.")
+    (pool_dir / "disabled-pack" / "pool.json").write_text('{"name": "disabled-pack", "disabled": true}\n', encoding="utf-8")
+
+    roots = load_pool_skill_roots(pool_dir=pool_dir)
+    assert [name for name, _ in roots] == ["gstack"]
+
+    cand_a = SkillMetadata(
+        name="gstack-review",
+        description="Pre-landing diff review for structural bugs and regressions.",
+        category="decision.review",
+        path=pool_dir / "gstack" / "skills" / "gstack-review",
+        provenance="gstack",
+    )
+    cand_b = SkillMetadata(
+        name="code-review",
+        description="Review branch changes along Standards and Spec axes.",
+        category="decision.review",
+        path=tmp_path / "code-review",
+        provenance="mstack",
+    )
+    res = ResolutionResult(
+        gate=GateResult(should_route=True, tier=2, reason="domain_match"),
+        selected_skills=[cand_a, cand_b],
+        confidence="medium",
+        confidence_score=0.58,
+        margin=0.6,
+        relative_margin=0.05,
+        dispatch_mode="shortlist",
+    )
+    adapter = get_adapter("antigravity-hook")
+    pl = adapter.build_payload(res, "Review branch changes", shortlist_candidates=[cand_a, cand_b])
+    out_obj = json.loads(adapter.format_output(pl))
+    msg = out_obj["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "<taxonomy-shortlist" in msg
+    assert "gstack-review" in msg
+    assert "code-review" in msg
+    assert "read_file" in msg
+    assert len(msg.encode("utf-8")) <= 1400
+

@@ -44,6 +44,10 @@ def get_default_taste_path() -> Path:
     if "TAXONOMY_HOME" in os.environ and os.environ["TAXONOMY_HOME"].strip():
         return (Path(os.environ["TAXONOMY_HOME"]).expanduser() / "taste.json").resolve()
 
+    antigravity_file = Path("~/.gemini/antigravity/taste.json").expanduser().resolve()
+    if antigravity_file.is_file():
+        return antigravity_file
+
     gemini_file = Path("~/.gemini/taxonomy/taste.json").expanduser().resolve()
     if gemini_file.is_file():
         return gemini_file

@@ -104,6 +104,8 @@ taxonomy hook "Profile memory usage and trace leaks" --agent mcp
 taxonomy hook "Review my diff before shipping" --agent antigravity-hook
 ```
 
+Antigravity hooks also index on-demand pools (`~/.gemini/taxonomy/pool/`), check `~/.gemini/antigravity/taste.json`, apply repo-aware filtering (`has_ios`, `has_github_workflows`, pure-backend UI isolation), and emit either direct instructions (`<= 10 KB`) or a compact `<taxonomy-shortlist>` (`<= 1.4 KB`) on close ties.
+
 ### 6. Automated Accuracy & Token Savings Benchmark
 
 Run empirical accuracy and context reduction benchmarks against our 130-prompt gold-standard dataset:
@@ -305,7 +307,7 @@ The CLI registers **18 subcommands** (17 core commands plus the `workbench` alia
 
 ## Test Suite
 
-Run the full evaluation suite across all **251** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, and scale tests:
+Run the full evaluation suite across all **258** checks (**257** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, and scale tests plus **1** live 2-tier stack golden eval):
 
 ```bash
 pytest -v

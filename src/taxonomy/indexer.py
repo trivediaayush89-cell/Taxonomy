@@ -22,6 +22,7 @@ DEFAULT_SKILL_ROOTS = [
 DEFAULT_SKILLS_CONFIG_PATH = Path("~/.gemini/config/skills.json").expanduser()
 DEFAULT_PLUGINS_DIR = Path("~/.gemini/config/plugins").expanduser()
 DEFAULT_CONFIG_JSON_PATH = Path("~/.gemini/config/config.json").expanduser()
+DEFAULT_POOL_DIR = Path("~/.gemini/taxonomy/pool").expanduser()
 
 _JSONC_STRING_OR_COMMENT_RE = re.compile(
     r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*.*?\*/',
@@ -98,6 +99,47 @@ def load_plugin_skill_roots(
     return discovered
 
 
+def load_pool_skill_roots(
+    pool_dir: Optional[Path | str] = None,
+) -> List[Tuple[str, Path]]:
+    """Discover on-demand Taxonomy-pool skill roots under ~/.gemini/taxonomy/pool/."""
+    if pool_dir is not None:
+        p_dir = Path(pool_dir).expanduser()
+    else:
+        env_pool = os.getenv("TAXONOMY_POOL_DIR", "").strip()
+        p_dir = Path(env_pool).expanduser() if env_pool else DEFAULT_POOL_DIR
+
+    if not p_dir.is_dir():
+        return []
+
+    discovered: List[Tuple[str, Path]] = []
+    saw_flat_skills = False
+    for entry in sorted(p_dir.iterdir(), key=lambda e: e.name):
+        if not entry.is_dir():
+            continue
+
+        skills_sub = entry / "skills"
+        if skills_sub.is_dir():
+            manifest_disabled = False
+            for manifest_path in (entry / "pool.json", entry / "plugin.json"):
+                if not manifest_path.is_file():
+                    continue
+                try:
+                    manifest_data = json.loads(_strip_jsonc(manifest_path.read_text(encoding="utf-8")))
+                    if isinstance(manifest_data, dict) and isinstance(manifest_data.get("disabled"), bool):
+                        manifest_disabled = manifest_data["disabled"]
+                except (OSError, json.JSONDecodeError):
+                    pass
+                break
+            if not manifest_disabled:
+                discovered.append((entry.name, skills_sub))
+        elif (entry / "SKILL.md").is_file() and not saw_flat_skills:
+            discovered.append(("pool", p_dir))
+            saw_flat_skills = True
+
+    return discovered
+
+
 def load_skills_config(config_path: Optional[Path | str] = None) -> Tuple[List[Path], Set[str]]:
     """Read ~/.gemini/config/skills.json to discover configured skill roots and excluded skill names."""
     path = Path(config_path).expanduser() if config_path is not None else DEFAULT_SKILLS_CONFIG_PATH
@@ -145,6 +187,7 @@ class SkillIndexer:
         excluded_skills: Optional[Iterable[str]] = None,
         plugins_dir: Optional[Path | str] = None,
         config_json_path: Optional[Path | str] = None,
+        pool_dir: Optional[Path | str] = None,
     ):
         self.excluded_skills: Set[str] = set(excluded_skills or [])
         self._root_to_plugin: Dict[Path, str] = {}
@@ -158,12 +201,21 @@ class SkillIndexer:
                 plugin_roots.append(plugin_skills_dir)
                 if plugin_skills_dir.exists():
                     self._root_to_plugin[plugin_skills_dir.resolve()] = plugin_name
-            # Priority order: ~/.gemini/config/skills -> skills.json / ~/.agents/skills -> plugins -> builtin
+            pool_pairs = load_pool_skill_roots(pool_dir)
+            pool_roots: List[Path] = []
+            for pool_name, pool_skills_dir in pool_pairs:
+                pool_roots.append(pool_skills_dir)
+                if pool_skills_dir.exists():
+                    resolved_pool = pool_skills_dir.resolve()
+                    if resolved_pool not in self._root_to_plugin:
+                        self._root_to_plugin[resolved_pool] = pool_name
+            # Priority order: ~/.gemini/config/skills -> skills.json / ~/.agents/skills -> plugins -> pool -> builtin
             candidate_roots = [
                 DEFAULT_SKILL_ROOTS[0],
                 *cfg_roots,
                 *DEFAULT_SKILL_ROOTS[1:-1],
                 *plugin_roots,
+                *pool_roots,
                 DEFAULT_SKILL_ROOTS[-1],
             ]
         else:

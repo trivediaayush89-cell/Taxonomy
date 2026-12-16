@@ -66,9 +66,13 @@ def _extract_prompt_and_workspace(payload: Dict[str, Any]) -> tuple[str, Optiona
     workspace: Optional[str] = None
     ws_paths = payload.get("workspacePaths")
     if isinstance(ws_paths, list) and ws_paths:
-        first_ws = ws_paths[0]
-        if isinstance(first_ws, str) and first_ws.strip():
-            workspace = first_ws.strip()
+        non_empty_ws = [str(p).strip() for p in ws_paths if isinstance(p, str) and p.strip()]
+        for cand_ws in non_empty_ws:
+            if Path(cand_ws).exists():
+                workspace = cand_ws
+                break
+        if not workspace and non_empty_ws:
+            workspace = non_empty_ws[0]
     if not workspace and isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
         workspace = payload["cwd"].strip()
 
@@ -140,9 +144,9 @@ def run_hook(
     # Ensure indexer exists so explicit /slash commands can resolve exact or stack-prefixed skills
     if skills_roots is not None:
         if _hook_mod._GLOBAL_INDEXER is None or _hook_mod._GLOBAL_ROOTS_KEY != _hook_mod._normalize_roots_key(skills_roots):
-            _hook_mod.init_dispatcher(skills_roots=skills_roots, max_skills=4, workspace_root=workspace)
+            _hook_mod.init_dispatcher(skills_roots=skills_roots, max_skills=3, workspace_root=workspace)
     elif _hook_mod._GLOBAL_INDEXER is None:
-        _hook_mod.init_dispatcher(max_skills=4, workspace_root=workspace)
+        _hook_mod.init_dispatcher(max_skills=3, workspace_root=workspace)
 
     indexer = _hook_mod._GLOBAL_INDEXER or SkillIndexer(skills_roots)
     prefer = _resolve_slash_prefer(prompt, indexer)
@@ -151,15 +155,15 @@ def run_hook(
     result = _hook_mod.dispatch_prompt(
         prompt=prompt,
         skills_roots=skills_roots,
-        max_skills=4,
+        max_skills=3,
         force_route=force_route,
         prefer=prefer,
         workspace_root=workspace,
     )
 
+    resolver = _hook_mod._GLOBAL_RESOLVER
     fallbacks = []
     if result.selected_skills:
-        resolver = _hook_mod._GLOBAL_RESOLVER
         sel_names = {s.name for s in result.selected_skills}
         scored_runners = sorted(
             (n for n, sc in result.skill_scores.items() if n not in sel_names and sc.final_score > 0),
@@ -172,8 +176,30 @@ def run_hook(
                 if len(fallbacks) >= 3:
                     break
 
+    shortlist_candidates = None
+    if getattr(result, "dispatch_mode", "direct") == "shortlist" and result.skill_scores:
+        all_scored = sorted(
+            (n for n, sc in result.skill_scores.items() if sc.final_score > 0),
+            key=lambda n: (-result.skill_scores[n].final_score, n),
+        )
+        # Prefer genuine scored candidates over synthetic base_score=2.0 triad partners when >= 2 lexical matches exist
+        lexical_first = [n for n in all_scored if result.skill_scores[n].base_score != 2.0]
+        ordered_names = lexical_first if len(lexical_first) >= 2 else all_scored
+        shortlist_candidates = []
+        for name in ordered_names:
+            sk = indexer.get_skill(name)
+            if sk and sk.status != "deprecated" and not (resolver and resolver._is_skill_trust_blocked(sk)):
+                shortlist_candidates.append(sk)
+                if len(shortlist_candidates) >= 5:
+                    break
+
     adapter = get_adapter("antigravity-hook")
-    adapter_payload = adapter.build_payload(result, prompt, fallback_candidates=fallbacks)
+    adapter_payload = adapter.build_payload(
+        result,
+        prompt,
+        fallback_candidates=fallbacks,
+        shortlist_candidates=shortlist_candidates,
+    )
     return adapter.format_output(adapter_payload, as_json=True)
 
 

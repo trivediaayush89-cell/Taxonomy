@@ -130,6 +130,8 @@ class ResolutionResult:
     confidence: str = "none"  # "high", "medium", "low", "none"
     confidence_score: float = 0.0  # Normalized 0.0 to 1.0 calibrated confidence
     margin: float = 0.0  # Score delta between candidate #1 and runner-up
+    relative_margin: float = 0.0  # Normalized (top_score - runner_up_score) / top_score
+    dispatch_mode: str = "direct"  # "direct", "shortlist", or "abstain"
     abstained: bool = False  # True when dispatcher abstains due to weak confidence or gate bypass
     abstention_reason: Optional[str] = None
     catalog_hash: Optional[str] = None  # Deterministic 16-hex digest of indexed skill catalog
@@ -150,6 +152,8 @@ class ResolutionResult:
             "confidence": self.confidence,
             "confidence_score": round(self.confidence_score, 2),
             "margin": round(self.margin, 2),
+            "relative_margin": round(self.relative_margin, 3),
+            "dispatch_mode": self.dispatch_mode,
             "abstained": self.abstained,
             "abstention_reason": self.abstention_reason,
             "catalog_hash": self.catalog_hash,

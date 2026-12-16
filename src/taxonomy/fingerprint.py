@@ -21,7 +21,7 @@ WORKSPACE_CONTAINERS = frozenset({
 })
 
 DIRECT_WORKSPACES = frozenset({
-    "frontend", "backend", "client", "server", "web", "api", "contracts",
+    "frontend", "backend", "client", "server", "web", "api", "contracts", "ios",
 })
 
 WORKSPACE_MARKERS = frozenset({
@@ -36,6 +36,7 @@ KNOWN_MANIFEST_NAMES = frozenset({
     "tsconfig.json", "jsconfig.json", "requirements.txt", "setup.py", "alembic.ini",
     "pipfile", "poetry.lock", "pnpm-workspace.yaml", "pnpm-workspace.yml",
     "lerna.json", "turbo.json", "dockerfile", "docker-compose.yml", "docker-compose.yaml",
+    "package.swift", "podfile", "cartfile", "info.plist",
 })
 
 
@@ -45,7 +46,7 @@ def _is_manifest_file(name_lower: str) -> bool:
         return True
     if name_lower.startswith(("next.config.", "tailwind.config.", "hardhat.config.")):
         return True
-    if name_lower.endswith(".sol"):
+    if name_lower.endswith((".sol", ".swift")):
         return True
     return False
 
@@ -73,6 +74,8 @@ class ProjectFingerprint:
     is_pure_backend: bool = False
     is_pure_contract: bool = False
     is_fullstack: bool = False
+    has_ios: bool = False
+    has_github_workflows: bool = False
     scan_latency_ms: float = 0.0
 
     def to_dict(self) -> dict:
@@ -87,6 +90,8 @@ class ProjectFingerprint:
             "is_pure_backend": self.is_pure_backend,
             "is_pure_contract": self.is_pure_contract,
             "is_fullstack": self.is_fullstack,
+            "has_ios": self.has_ios,
+            "has_github_workflows": self.has_github_workflows,
             "scan_latency_ms": round(self.scan_latency_ms, 3),
         }
 
@@ -116,7 +121,46 @@ def _compute_cache_token(root: Path) -> Tuple[Tuple[str, ...], Tuple[Tuple[str, 
                     if entry.is_file() and _is_manifest_file(name_lower):
                         manifest_tokens.append((entry.name, entry.stat().st_mtime))
                     elif entry.is_dir():
-                        if name_lower in WORKSPACE_CONTAINERS:
+                        if name_lower.endswith((".xcodeproj", ".xcworkspace")):
+                            workspace_dirs.append(entry.name)
+                        elif name_lower == ".github":
+                            wf_dir = Path(entry.path) / "workflows"
+                            if wf_dir.is_dir():
+                                workspace_dirs.append(".github/workflows")
+                                try:
+                                    with os.scandir(wf_dir) as wf_it:
+                                        for wf in wf_it:
+                                            wf_lower = wf.name.lower()
+                                            if wf.is_file() and wf_lower.endswith((".yml", ".yaml")):
+                                                manifest_tokens.append((
+                                                    f".github/workflows/{wf.name}",
+                                                    wf.stat().st_mtime,
+                                                ))
+                                except OSError:
+                                    pass
+                        elif name_lower == "sources":
+                            workspace_dirs.append(entry.name)
+                            try:
+                                with os.scandir(entry.path) as src_it:
+                                    for m in src_it:
+                                        m_lower = m.name.lower()
+                                        if m.is_file() and m_lower.endswith(".swift"):
+                                            manifest_tokens.append((f"{entry.name}/{m.name}", m.stat().st_mtime))
+                                        elif m.is_dir() and m_lower not in IGNORED_DIRS:
+                                            workspace_dirs.append(f"{entry.name}/{m.name}")
+                                            try:
+                                                with os.scandir(m.path) as sub_src_it:
+                                                    for sm in sub_src_it:
+                                                        if sm.is_file() and sm.name.lower().endswith(".swift"):
+                                                            manifest_tokens.append((
+                                                                f"{entry.name}/{m.name}/{sm.name}",
+                                                                sm.stat().st_mtime,
+                                                            ))
+                                            except OSError:
+                                                pass
+                            except OSError:
+                                pass
+                        elif name_lower in WORKSPACE_CONTAINERS:
                             workspace_dirs.append(entry.name)
                             try:
                                 with os.scandir(entry.path) as sub_it:
@@ -132,6 +176,8 @@ def _compute_cache_token(root: Path) -> Tuple[Tuple[str, ...], Tuple[Tuple[str, 
                                                                 f"{entry.name}/{sub.name}/{m.name}",
                                                                 m.stat().st_mtime,
                                                             ))
+                                                        elif m.is_dir() and m_lower.endswith((".xcodeproj", ".xcworkspace")):
+                                                            workspace_dirs.append(f"{entry.name}/{sub.name}/{m.name}")
                                             except OSError:
                                                 pass
                             except OSError:
@@ -232,6 +278,7 @@ def find_project_root(start_dir: Optional[Path | str] = None) -> Path:
     root_markers = (
         "package.json", "pyproject.toml", "Cargo.toml",
         "go.mod", "foundry.toml", "hardhat.config.js", "hardhat.config.ts",
+        "Package.swift",
     )
     for m in root_markers:
         if (curr / m).exists():
@@ -250,21 +297,22 @@ def _inspect_directory_manifests(
     max_inspect_bytes: int,
     ecosystems: Set[str],
     manifests: List[str],
-) -> Tuple[Optional[str], bool, bool, bool]:
+) -> Tuple[Optional[str], bool, bool, bool, bool]:
     """Inspects manifest files in a single directory.
 
     Returns:
-        (detected_primary_lang, has_frontend, has_backend, has_contracts)
+        (detected_primary_lang, has_frontend, has_backend, has_contracts, has_ios)
     """
     detected_lang: Optional[str] = None
     has_fe = False
     has_be = False
     has_ct = False
+    has_dir_ios = False
 
     try:
         entries = {e.name.lower(): e for e in dir_path.iterdir() if e.name not in IGNORED_DIRS}
     except OSError:
-        return None, False, False, False
+        return None, False, False, False, False
 
     # 1. Smart Contracts / EVM / Web3
     if "foundry.toml" in entries:
@@ -427,7 +475,24 @@ def _inspect_directory_manifests(
     if any(k in entries for k in ("dockerfile", "docker-compose.yml", "docker-compose.yaml")):
         ecosystems.add("docker")
 
-    return detected_lang, has_fe, has_be, has_ct
+    # 7. iOS / Swift / Xcode
+    for k, entry_path in entries.items():
+        if k.endswith((".xcodeproj", ".xcworkspace")):
+            has_dir_ios = True
+            manifests.append(f"{rel_prefix}{entry_path.name}")
+            ecosystems.update(["ios", "swift"])
+            detected_lang = detected_lang or "swift"
+        elif k in ("package.swift", "podfile", "cartfile", "info.plist"):
+            has_dir_ios = True
+            manifests.append(f"{rel_prefix}{entry_path.name}")
+            ecosystems.update(["ios", "swift"])
+            detected_lang = detected_lang or "swift"
+        elif k.endswith(".swift"):
+            has_dir_ios = True
+            ecosystems.update(["ios", "swift"])
+            detected_lang = detected_lang or "swift"
+
+    return detected_lang, has_fe, has_be, has_ct, has_dir_ios
 
 
 def detect_project_fingerprint(
@@ -466,12 +531,12 @@ def detect_project_fingerprint(
     suggested_weights: Dict[str, float] = {}
 
     # Inspect root directory
-    root_lang, has_frontend, has_backend, has_contracts = _inspect_directory_manifests(
+    root_lang, has_frontend, has_backend, has_contracts, has_ios = _inspect_directory_manifests(
         root, "", max_inspect_bytes, ecosystems, manifests
     )
     primary_lang = primary_lang or root_lang
 
-    # Inspect nested workspaces (ISS-20: apps/*, packages/*, services/*, crates/*, contracts/*, frontend, backend)
+    # Inspect nested workspaces (ISS-20: apps/*, packages/*, services/*, crates/*, contracts/*, frontend, backend, ios)
     try:
         root_entries = {e.name.lower(): e for e in root.iterdir() if e.name not in IGNORED_DIRS}
     except OSError:
@@ -484,27 +549,73 @@ def detect_project_fingerprint(
             try:
                 for sub in c_dir.iterdir():
                     if sub.is_dir() and sub.name.lower() not in IGNORED_DIRS:
-                        s_lang, s_fe, s_be, s_ct = _inspect_directory_manifests(
+                        s_lang, s_fe, s_be, s_ct, s_ios = _inspect_directory_manifests(
                             sub, f"{c_name}/{sub.name}/", max_inspect_bytes, ecosystems, manifests
                         )
                         primary_lang = primary_lang or s_lang
                         has_frontend = has_frontend or s_fe
                         has_backend = has_backend or s_be
                         has_contracts = has_contracts or s_ct
+                        has_ios = has_ios or s_ios
             except OSError:
                 pass
 
-    # Direct workspace directories (frontend, backend, client, server, web, api, contracts)
+    # Direct workspace directories (frontend, backend, client, server, web, api, contracts, ios)
     for d_name in DIRECT_WORKSPACES:
         if d_name in root_entries and root_entries[d_name].is_dir():
             d_dir = root_entries[d_name]
-            s_lang, s_fe, s_be, s_ct = _inspect_directory_manifests(
+            s_lang, s_fe, s_be, s_ct, s_ios = _inspect_directory_manifests(
                 d_dir, f"{d_name}/", max_inspect_bytes, ecosystems, manifests
             )
             primary_lang = primary_lang or s_lang
             has_frontend = has_frontend or s_fe
             has_backend = has_backend or s_be
             has_contracts = has_contracts or s_ct
+            has_ios = has_ios or s_ios
+            # Scan 1 nested level inside ios/ for .xcodeproj or .swift files
+            if d_name == "ios":
+                try:
+                    for sub in d_dir.iterdir():
+                        if sub.is_dir() and sub.name.lower() not in IGNORED_DIRS:
+                            if sub.name.lower().endswith((".xcodeproj", ".xcworkspace")):
+                                has_ios = True
+                                manifests.append(f"ios/{sub.name}")
+                                ecosystems.update(["ios", "swift"])
+                                primary_lang = primary_lang or "swift"
+                except OSError:
+                    pass
+
+    # SwiftPM Sources/ check (direct .swift files or Sources/<Target>/*.swift)
+    sources_dir = root_entries.get("sources")
+    if sources_dir and sources_dir.is_dir():
+        try:
+            for item in sources_dir.iterdir():
+                if item.is_file() and item.name.lower().endswith(".swift"):
+                    has_ios = True
+                    ecosystems.update(["ios", "swift"])
+                    primary_lang = primary_lang or "swift"
+                elif item.is_dir() and item.name.lower() not in IGNORED_DIRS:
+                    for sub in item.iterdir():
+                        if sub.is_file() and sub.name.lower().endswith(".swift"):
+                            has_ios = True
+                            ecosystems.update(["ios", "swift"])
+                            primary_lang = primary_lang or "swift"
+                            break
+        except OSError:
+            pass
+
+    # GitHub Actions workflows check (.github/workflows/*.yml|*.yaml)
+    has_github_workflows = False
+    wf_dir = root / ".github" / "workflows"
+    if wf_dir.is_dir():
+        try:
+            for wf in sorted(wf_dir.iterdir(), key=lambda p: p.name):
+                if wf.is_file() and wf.name.lower().endswith((".yml", ".yaml")):
+                    has_github_workflows = True
+                    ecosystems.add("github-actions")
+                    manifests.append(f".github/workflows/{wf.name}")
+        except OSError:
+            pass
 
     # Determine domain categorization & full-stack detection
     is_fullstack = has_frontend and (has_backend or has_contracts)
@@ -512,7 +623,7 @@ def detect_project_fingerprint(
         ecosystems.add("full-stack")
 
     is_pure_contract = has_contracts and not has_frontend and not (has_backend and "fastapi" in ecosystems)
-    is_pure_backend = (has_backend or has_contracts) and not has_frontend
+    is_pure_backend = (has_backend or has_contracts) and not has_frontend and not has_ios
 
     # Build recommended skill alignments via extensible registry
     from taxonomy.registry import get_stack_alignments
@@ -564,6 +675,8 @@ def detect_project_fingerprint(
         is_pure_backend=is_pure_backend,
         is_pure_contract=is_pure_contract,
         is_fullstack=is_fullstack,
+        has_ios=has_ios,
+        has_github_workflows=has_github_workflows,
         scan_latency_ms=elapsed_ms,
     )
 

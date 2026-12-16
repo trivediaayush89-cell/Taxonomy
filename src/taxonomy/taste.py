@@ -27,7 +27,8 @@ from taxonomy.registry import (
 
 logger = logging.getLogger("taxonomy.taste")
 
-DEFAULT_USER_TASTE_PATH = get_default_taste_path()
+_INITIAL_DEFAULT_USER_TASTE_PATH = get_default_taste_path()
+DEFAULT_USER_TASTE_PATH = _INITIAL_DEFAULT_USER_TASTE_PATH
 FALLBACK_USER_PROFILE_PATH = Path("~/.gemini/developer-profile.local.md").expanduser()
 WORKSPACE_TASTE_REL_PATH = Path(".taxonomy/taste.json")
 
@@ -476,7 +477,9 @@ def find_workspace_taste_path(start_dir: Optional[Path | str] = None) -> Optiona
 
 def get_user_taste_path() -> Path:
     """Return the default canonical path for user taste configuration."""
-    return DEFAULT_USER_TASTE_PATH
+    if DEFAULT_USER_TASTE_PATH != _INITIAL_DEFAULT_USER_TASTE_PATH:
+        return DEFAULT_USER_TASTE_PATH
+    return get_default_taste_path()
 
 
 def get_workspace_taste_path(start_dir: Optional[Path | str] = None) -> Path:

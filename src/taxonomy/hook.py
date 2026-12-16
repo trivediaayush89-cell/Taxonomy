@@ -79,6 +79,24 @@ def dispatch_prompt(
             resolved_ws = Path(workspace_root).resolve() if workspace_root else None
             if _GLOBAL_RESOLVER.workspace_root != resolved_ws:
                 _GLOBAL_RESOLVER.workspace_root = resolved_ws
+                if resolved_ws is not None:
+                    try:
+                        from taxonomy.fingerprint import detect_project_fingerprint
+                        _GLOBAL_RESOLVER.fingerprint = detect_project_fingerprint(resolved_ws)
+                    except Exception:
+                        _GLOBAL_RESOLVER.fingerprint = None
+                else:
+                    _GLOBAL_RESOLVER.fingerprint = None
+                tp = _GLOBAL_RESOLVER.taste_profile
+                if tp and not tp.is_empty():
+                    has_fe_pref = any(k.startswith(("frontend.", "ui.")) for k in tp.preferred_skills)
+                    has_be_pref = any(
+                        k.startswith(("backend.", "db.", "api.", "security.blockchain", "systems."))
+                        for k in tp.preferred_skills
+                    )
+                    _GLOBAL_RESOLVER._is_fullstack_from_taste = has_fe_pref and has_be_pref
+                else:
+                    _GLOBAL_RESOLVER._is_fullstack_from_taste = False
                 from taxonomy.efficacy import EfficacyTracker
                 try:
                     _GLOBAL_RESOLVER.efficacy_tracker = EfficacyTracker(workspace_root=resolved_ws)

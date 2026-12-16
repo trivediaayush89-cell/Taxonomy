@@ -290,6 +290,16 @@ PHASE_CATEGORY_MAP = LIFECYCLE_PHASE_CATEGORY_MAP
 
 
 DEFAULT_SCORE_DROPOFF_RATIO = 0.48
+HIGH_CONFIDENCE_REL_MARGIN = 0.28
+HIGH_CONFIDENCE_ABS_MARGIN_LARGE = 2.0
+HIGH_CONFIDENCE_ABS_MARGIN_SMALL = 0.35
+
+STRONG_EXPLICIT_UI_SIGNALS = frozenset({
+    "ui", "ux", "frontend", "front-end", "react", "nextjs", "next-js", "vue", "svelte",
+    "astro", "tailwind", "css", "html", "tsx", "jsx", "landing", "webpage", "website",
+    "wcag", "framer-motion", "gsap", "scrollytelling", "storybook", "figma", "browser",
+    "unslop", "vibecoded", "vibe-coded",
+})
 
 
 _EXT_CONTEXT_HINTS: Dict[str, str] = {
@@ -540,6 +550,24 @@ class SkillResolver:
             return st != "approved"
         return False
 
+    def _is_repo_incompatible(
+        self,
+        skill: SkillMetadata,
+        active_fp: Optional[Any],
+        direct_name_match: bool,
+        direct_prefer: Set[str],
+    ) -> bool:
+        """Suppress environment-impossible skills (e.g. iOS without Swift/Xcode, CI-audit without workflows)."""
+        if active_fp is None or direct_name_match or skill.name in direct_prefer:
+            return False
+        if (skill.category == "mobile.ios" or skill.name.startswith("gstack-ios-")) and not getattr(
+            active_fp, "has_ios", False
+        ):
+            return True
+        if skill.name == "gstack-ci-audit" and not getattr(active_fp, "has_github_workflows", False):
+            return True
+        return False
+
     def _is_repo_local_taste_blocked(self, skill: SkillMetadata, direct_prefer: Set[str], refresh: bool = False) -> bool:
         """Prevent cloned repo .taxonomy/taste.json from boosting unapproved repo-local skills."""
         if skill.name in direct_prefer:
@@ -703,6 +731,8 @@ class SkillResolver:
                 confidence="none",
                 confidence_score=0.0,
                 margin=0.0,
+                relative_margin=0.0,
+                dispatch_mode="abstain",
                 abstained=True,
                 abstention_reason=f"gate_bypassed ({gate_res.reason})",
                 catalog_hash=catalog_hash,
@@ -717,8 +747,10 @@ class SkillResolver:
         prompt_words, prompt_stems = tokenize_code_aware(effective_prompt)
 
         # Domain Negative Selection: if prompt has pure backend/systems signals and zero UI/frontend signals,
-        # lock out UI/frontend categories unless the user explicitly names a UI skill or in full-stack contexts.
+        # or if active repo fingerprint is strictly pure-backend without explicit UI technology terms,
+        # lock out UI/frontend categories unless the user explicitly names a UI skill.
         has_ui_signal = bool(prompt_words.intersection(UI_FRONTEND_SIGNALS))
+        has_strong_ui_signal = bool(prompt_words.intersection(STRONG_EXPLICIT_UI_SIGNALS))
         has_backend_signal = bool(prompt_words.intersection(BACKEND_ONLY_SIGNALS))
 
         # Check full-stack context from active fingerprint or precomputed taste preferences
@@ -728,8 +760,12 @@ class SkillResolver:
             if active_fp is not None
             else self._is_fullstack_from_taste
         )
+        is_pure_backend_repo = bool(active_fp is not None and getattr(active_fp, "is_pure_backend", False))
 
-        if has_ui_signal:
+        if is_pure_backend_repo and not has_strong_ui_signal:
+            suppress_ui_categories = True
+            soft_suppress_ui = False
+        elif has_ui_signal:
             suppress_ui_categories = False
             soft_suppress_ui = False
         elif has_backend_signal:
@@ -818,6 +854,9 @@ class SkillResolver:
 
             compiled = self._get_compiled(skill)
             direct_name_match = compiled.name_lower in prompt_words or compiled.name_spaced in lower_prompt
+
+            if self._is_repo_incompatible(skill, active_fp, direct_name_match, direct_prefer):
+                continue
 
             is_ui_skill = compiled.is_ui_skill
 
@@ -964,6 +1003,8 @@ class SkillResolver:
                 confidence="none",
                 confidence_score=0.0,
                 margin=0.0,
+                relative_margin=0.0,
+                dispatch_mode="abstain",
                 abstained=True,
                 abstention_reason="no_matching_skills",
                 catalog_hash=catalog_hash,
@@ -977,6 +1018,11 @@ class SkillResolver:
         top_score = sorted_scores_desc[0]
         runner_up_score = sorted_scores_desc[1] if len(sorted_scores_desc) > 1 else 0.0
         margin = round(top_score - runner_up_score, 2)
+        relative_margin = (
+            1.0
+            if len(sorted_scores_desc) == 1
+            else (round(margin / top_score, 3) if top_score > 0 else 0.0)
+        )
 
         # Evaluate abstention on pure lexical base scores of active (non-avoided) candidates so
         # taste/efficacy biases or avoided skills cannot push a zero/weak BM25 match across the gate.
@@ -988,19 +1034,27 @@ class SkillResolver:
         catalog_n = max(1, len(all_skills))
         effective_threshold = compute_abstention_threshold(catalog_n, min_confidence_threshold)
         high_threshold = round(max(effective_threshold + 1.5, min(4.5, 2.0 + math.log(catalog_n))), 2)
+        min_abs_margin = HIGH_CONFIDENCE_ABS_MARGIN_LARGE if catalog_n > 27 else HIGH_CONFIDENCE_ABS_MARGIN_SMALL
 
-        if has_direct_prefer or effective_signal >= 8.0:
+        if has_direct_prefer:
             confidence = "high"
-            confidence_score = 1.0 if has_direct_prefer else round(min(1.0, 0.85 + (effective_signal / 50.0)), 2)
-        elif effective_signal >= high_threshold and margin >= 0.35:
+            confidence_score = 1.0
+            dispatch_mode = "direct"
+        elif effective_signal >= high_threshold and (
+            len(sorted_scores_desc) == 1
+            or (relative_margin >= HIGH_CONFIDENCE_REL_MARGIN and margin >= min_abs_margin)
+        ):
             confidence = "high"
-            confidence_score = round(min(0.95, 0.75 + (margin / 10.0)), 2)
+            confidence_score = round(min(1.0, 0.80 + (relative_margin * 0.20)), 2)
+            dispatch_mode = "direct"
         elif effective_signal >= effective_threshold:
             confidence = "medium"
-            confidence_score = round(0.50 + min(0.24, margin / 4.0), 2)
+            confidence_score = round(0.50 + min(0.24, relative_margin * 0.8), 2)
+            dispatch_mode = "shortlist"
         else:
             confidence = "low"
             confidence_score = round(max(0.05, effective_signal / 10.0), 2)
+            dispatch_mode = "abstain" if (not allow_low_confidence and not force_route) else "shortlist"
 
         abstained = False
         abstention_reason = None
@@ -1229,6 +1283,12 @@ class SkillResolver:
                         continue
                     if is_meta_skill(cand) and not has_agy_meta_signal and not (cand.name.lower() in prompt_words):
                         continue
+                    cand_direct = (
+                        cand.name.lower() in prompt_words
+                        or cand.name.lower().replace("-", " ") in lower_prompt
+                    )
+                    if self._is_repo_incompatible(cand, active_fp, cand_direct, direct_prefer):
+                        continue
                     valid_candidates.append(cand)
 
                 if valid_candidates:
@@ -1391,6 +1451,12 @@ class SkillResolver:
                     continue
                 if is_meta_skill(cand) and not has_agy_meta_signal and not (cand.name.lower() in prompt_words):
                     continue
+                cand_direct = (
+                    cand.name.lower() in prompt_words
+                    or cand.name.lower().replace("-", " ") in lower_prompt
+                )
+                if self._is_repo_incompatible(cand, active_fp, cand_direct, direct_prefer):
+                    continue
                 selected_skills.append(cand)
                 selected_names_set.add(name)
                 for c in cand.conflicts_with:
@@ -1494,6 +1560,8 @@ class SkillResolver:
             confidence=confidence,
             confidence_score=confidence_score,
             margin=margin,
+            relative_margin=relative_margin,
+            dispatch_mode=dispatch_mode,
             abstained=abstained,
             abstention_reason=abstention_reason,
             catalog_hash=catalog_hash,

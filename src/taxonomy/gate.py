@@ -91,6 +91,14 @@ DOMAIN_PATTERNS = [
     re.compile(r"\b(?:python|rust|golang|typescript|javascript|nodejs|node\.js|fastapi|flask|django|express|actix|tokio|spring|docker|kubernetes|k8s|terraform|ansible)\b", re.I),
     # VCS & CI/CD (ISS-12)
     re.compile(r"\b(?:git|pull-request|commit|branch|rebase|ci/cd|github actions|workflow)\b", re.I),
+    # Stack & Engineering Workflow Triggers (gstack, astack, pstack, mstack)
+    re.compile(
+        r"\b(?:gstack|pstack|mstack|astack|poteto|poteto-mode|karpathy|autoresearch|"
+        r"grill-me|grill me|office-hours|office hours|tdd|test-driven|domain modeling|"
+        r"blast radius|code review|pre-landing|sharpen|reframe|wayfinder|handoff|"
+        r"retrospective|retro|diagnose|statechart|ship pr|ship this|gstack-ship)\b",
+        re.I,
+    ),
 ]
 
 # Single pre-compiled alternation matching DOMAIN_PATTERNS in one pass (keeps 2048-char gating sub-millisecond)

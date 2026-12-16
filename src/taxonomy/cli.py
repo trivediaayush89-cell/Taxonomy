@@ -1847,6 +1847,7 @@ def cmd_hook(args):
     from taxonomy.hook import dispatch_prompt
 
     prompt = args.prompt
+    workspace = getattr(args, "workspace", None)
     if not prompt:
         if not sys.stdin.isatty():
             raw_stdin = sys.stdin.read().strip()
@@ -1854,7 +1855,13 @@ def cmd_hook(args):
                 try:
                     stdin_data = json.loads(raw_stdin)
                     if isinstance(stdin_data, dict):
-                        for k in ("prompt", "user_prompt", "query", "message"):
+                        if workspace is None:
+                            ws_paths = stdin_data.get("workspacePaths")
+                            if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str):
+                                workspace = ws_paths[0]
+                            elif isinstance(stdin_data.get("cwd"), str) and stdin_data["cwd"].strip():
+                                workspace = stdin_data["cwd"].strip()
+                        for k in ("lastUserInput", "prompt", "user_prompt", "query", "message"):
                             val = stdin_data.get(k)
                             if isinstance(val, str) and val.strip():
                                 raw_stdin = val.strip()
@@ -1871,7 +1878,6 @@ def cmd_hook(args):
     prefer = getattr(args, "prefer", None)
     max_skills = getattr(args, "max_skills", None)
     shadow = getattr(args, "shadow", False)
-    workspace = getattr(args, "workspace", None)
     skills_roots = [args.skills_dir] if getattr(args, "skills_dir", None) else None
     raw_files = getattr(args, "files", None)
     touched_files = [f.strip() for f in raw_files.split(",") if f.strip()] if raw_files else None
@@ -1920,7 +1926,7 @@ def cmd_hook(args):
                         break
 
     payload = adapter.build_payload(result, prompt, fallback_candidates=fallbacks)
-    as_json = getattr(args, "json", False) or adapter.agent_name in ("claude", "cursor", "mcp", "openai")
+    as_json = getattr(args, "json", False) or adapter.agent_name in ("claude", "cursor", "mcp", "openai", "antigravity-hook")
     output = adapter.format_output(payload, as_json=as_json)
     print(output)
 

@@ -138,6 +138,18 @@ def parse_skill_markdown(
             tags = []
         tags = [str(t).lower().strip() for t in tags if str(t).strip()]
 
+        triggers = data.get("triggers") or []
+        if isinstance(triggers, str):
+            triggers = [t.strip() for t in triggers.split(",") if t.strip()]
+        elif not isinstance(triggers, list):
+            triggers = []
+        seen_tags = set(tags)
+        for trig in triggers:
+            trig_norm = str(trig).lower().strip()
+            if trig_norm and trig_norm not in seen_tags:
+                tags.append(trig_norm)
+                seen_tags.add(trig_norm)
+
         status = str(data.get("status") or "active").lower().strip()
         if status not in ("active", "experimental", "deprecated"):
             status = "active"

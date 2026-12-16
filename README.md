@@ -99,6 +99,9 @@ taxonomy hook "Fix CSS layout bug in navbar" --agent cursor
 
 # Format dynamic tool router payload for Model Context Protocol (MCP)
 taxonomy hook "Profile memory usage and trace leaks" --agent mcp
+
+# Format Antigravity PreInvocation hook payload (or run via hooks.json: python -m taxonomy.antigravity_hook)
+taxonomy hook "Review my diff before shipping" --agent antigravity-hook
 ```
 
 ### 6. Automated Accuracy & Token Savings Benchmark
@@ -302,7 +305,7 @@ The CLI registers **18 subcommands** (17 core commands plus the `workbench` alia
 
 ## Test Suite
 
-Run the full evaluation suite across all **247** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, and scale tests:
+Run the full evaluation suite across all **251** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, and scale tests:
 
 ```bash
 pytest -v

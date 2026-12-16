@@ -37,7 +37,7 @@ def test_marketing_portfolio_resolves_3_skill_triad():
     res = resolver.resolve("Build and design a clean marketing portfolio page")
 
     selected_names = [s.name for s in res.selected_skills]
-    assert len(selected_names) == 3, f"Expected 3-skill pod triad, got {selected_names}"
+    assert 3 <= len(selected_names) <= resolver.max_skills, f"Expected 3-{resolver.max_skills} pod triad, got {selected_names}"
     assert selected_names[0] == "design-taste-frontend"
     assert "frontend-ui-engineering" in selected_names
     assert "engineering-quality-gate" in selected_names
@@ -59,7 +59,7 @@ def test_product_saas_dashboard_resolves_3_skill_triad():
     res = resolver.resolve("Build a SaaS dashboard with user settings and analytics tables")
 
     selected_names = [s.name for s in res.selected_skills]
-    assert len(selected_names) == 3, f"Expected 3-skill pod triad, got {selected_names}"
+    assert 3 <= len(selected_names) <= resolver.max_skills, f"Expected 3-{resolver.max_skills} pod triad, got {selected_names}"
     assert selected_names[0] == "impeccable"
     assert "frontend-ui-engineering" in selected_names
     assert "engineering-quality-gate" in selected_names
@@ -80,7 +80,7 @@ def test_sloppy_ui_cleanup_resolves_3_skill_triad():
     res = resolver.resolve("Unslop and cleanup this messy AI-generated vibecoded screen")
 
     selected_names = [s.name for s in res.selected_skills]
-    assert len(selected_names) == 3, f"Expected 3-skill pod triad, got {selected_names}"
+    assert 3 <= len(selected_names) <= resolver.max_skills, f"Expected 3-{resolver.max_skills} pod triad, got {selected_names}"
     assert selected_names[0] == "unslop"
     assert "frontend-ui-engineering" in selected_names
     assert "engineering-quality-gate" in selected_names

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import stat
 from collections import defaultdict
 from pathlib import Path
@@ -19,6 +20,82 @@ DEFAULT_SKILL_ROOTS = [
 ]
 
 DEFAULT_SKILLS_CONFIG_PATH = Path("~/.gemini/config/skills.json").expanduser()
+DEFAULT_PLUGINS_DIR = Path("~/.gemini/config/plugins").expanduser()
+DEFAULT_CONFIG_JSON_PATH = Path("~/.gemini/config/config.json").expanduser()
+
+_JSONC_STRING_OR_COMMENT_RE = re.compile(
+    r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*.*?\*/',
+    re.DOTALL,
+)
+_JSONC_TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
+
+
+def _strip_jsonc(raw: str) -> str:
+    """Strip // comments, /* */ comments, and trailing commas from JSONC safely."""
+    no_comments = _JSONC_STRING_OR_COMMENT_RE.sub(
+        lambda m: m.group(1) if m.group(1) is not None else "",
+        raw,
+    )
+    return _JSONC_TRAILING_COMMA_RE.sub(r"\1", no_comments)
+
+
+def load_plugin_skill_roots(
+    plugins_dir: Optional[Path | str] = None,
+    config_json_path: Optional[Path | str] = None,
+) -> List[Tuple[str, Path]]:
+    """Discover enabled Antigravity plugin skill roots under ~/.gemini/config/plugins/."""
+    p_dir = Path(plugins_dir).expanduser() if plugins_dir is not None else DEFAULT_PLUGINS_DIR
+    cfg_path = Path(config_json_path).expanduser() if config_json_path is not None else DEFAULT_CONFIG_JSON_PATH
+
+    if not p_dir.is_dir():
+        return []
+
+    cfg_overrides: Dict[str, bool] = {}
+    if cfg_path.is_file():
+        try:
+            cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            plugins_map = cfg_data.get("plugins", {}) if isinstance(cfg_data, dict) else {}
+            if isinstance(plugins_map, dict):
+                for k, v in plugins_map.items():
+                    if isinstance(v, dict) and isinstance(v.get("enabled"), bool):
+                        cfg_overrides[str(k)] = v["enabled"]
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    discovered: List[Tuple[str, Path]] = []
+    for entry in sorted(p_dir.iterdir(), key=lambda e: e.name):
+        if not entry.is_dir():
+            continue
+
+        manifest_path: Optional[Path] = None
+        for rel in (
+            entry / "plugin.json",
+            entry / ".antigravity-plugin" / "plugin.json",
+            entry / ".gemini-plugin" / "plugin.json",
+        ):
+            if rel.is_file():
+                manifest_path = rel
+                break
+        if manifest_path is None:
+            continue
+
+        skills_sub = entry / "skills"
+        if not skills_sub.is_dir():
+            continue
+
+        manifest_disabled = False
+        try:
+            manifest_data = json.loads(_strip_jsonc(manifest_path.read_text(encoding="utf-8")))
+            if isinstance(manifest_data, dict) and isinstance(manifest_data.get("disabled"), bool):
+                manifest_disabled = manifest_data["disabled"]
+        except (OSError, json.JSONDecodeError):
+            pass
+
+        enabled = cfg_overrides[entry.name] if entry.name in cfg_overrides else (not manifest_disabled)
+        if enabled:
+            discovered.append((entry.name, skills_sub))
+
+    return discovered
 
 
 def load_skills_config(config_path: Optional[Path | str] = None) -> Tuple[List[Path], Set[str]]:
@@ -66,14 +143,29 @@ class SkillIndexer:
         skills_roots: Optional[List[Path | str]] = None,
         skills_config_path: Optional[Path | str] = None,
         excluded_skills: Optional[Iterable[str]] = None,
+        plugins_dir: Optional[Path | str] = None,
+        config_json_path: Optional[Path | str] = None,
     ):
         self.excluded_skills: Set[str] = set(excluded_skills or [])
+        self._root_to_plugin: Dict[Path, str] = {}
 
         if skills_roots is None:
             cfg_roots, cfg_excludes = load_skills_config(skills_config_path)
             self.excluded_skills.update(cfg_excludes)
-            # Priority order: ~/.gemini/config/skills -> skills.json roots / ~/.agents/skills -> builtin
-            candidate_roots = [DEFAULT_SKILL_ROOTS[0], *cfg_roots, *DEFAULT_SKILL_ROOTS[1:]]
+            plugin_pairs = load_plugin_skill_roots(plugins_dir, config_json_path)
+            plugin_roots: List[Path] = []
+            for plugin_name, plugin_skills_dir in plugin_pairs:
+                plugin_roots.append(plugin_skills_dir)
+                if plugin_skills_dir.exists():
+                    self._root_to_plugin[plugin_skills_dir.resolve()] = plugin_name
+            # Priority order: ~/.gemini/config/skills -> skills.json / ~/.agents/skills -> plugins -> builtin
+            candidate_roots = [
+                DEFAULT_SKILL_ROOTS[0],
+                *cfg_roots,
+                *DEFAULT_SKILL_ROOTS[1:-1],
+                *plugin_roots,
+                DEFAULT_SKILL_ROOTS[-1],
+            ]
         else:
             if skills_config_path is not None:
                 _, cfg_excludes = load_skills_config(skills_config_path)
@@ -95,6 +187,34 @@ class SkillIndexer:
         self._cached_mtimes: Dict[str, float] = {}
         self._path_to_skill_name: Dict[str, str] = {}
         self._catalog_hash: Optional[str] = None
+
+    def _register_parsed_skill(
+        self,
+        root: Path,
+        p: Path,
+        mtime: float,
+        metadata: Optional[SkillMetadata],
+        seen_skill_names: Set[str],
+    ) -> None:
+        """Store parsed skill metadata, disambiguating colliding names inside plugin roots."""
+        if not metadata or metadata.name in self.excluded_skills:
+            return
+        plugin_name = self._root_to_plugin.get(root)
+        if plugin_name and metadata.name in seen_skill_names:
+            base_name = metadata.name
+            disambiguated = f"{plugin_name}:{base_name}"
+            suffix = 2
+            while disambiguated in seen_skill_names:
+                disambiguated = f"{plugin_name}:{base_name}-{suffix}"
+                suffix += 1
+            metadata.name = disambiguated
+
+        path_key = str(p)
+        self._cached_mtimes[path_key] = mtime
+        self._path_to_skill_name[path_key] = metadata.name
+        if metadata.name not in seen_skill_names:
+            self._skills_by_name[metadata.name] = metadata
+            seen_skill_names.add(metadata.name)
 
     def scan(self, force: bool = False) -> Dict[str, SkillMetadata]:
         """Scan skills roots and refresh the index where files have changed."""
@@ -130,6 +250,8 @@ class SkillIndexer:
 
                 if force or last_mtime is None or current_mtime > last_mtime or cached_name is None:
                     files_to_parse.append((root, Path(skill_path_str), current_mtime))
+                elif cached_name in seen_skill_names and root in self._root_to_plugin:
+                    files_to_parse.append((root, Path(skill_path_str), current_mtime))
                 else:
                     # Unchanged file: respect root precedence
                     if cached_name not in seen_skill_names and cached_name in self._skills_by_name:
@@ -142,25 +264,10 @@ class SkillIndexer:
                 with ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 4)) as executor:
                     futures = [executor.submit(parse_skill_markdown, p, root) for root, p, _ in files_to_parse]
                     for (root, p, mtime), f in zip(files_to_parse, futures):
-                        metadata = f.result()
-                        if metadata and metadata.name not in self.excluded_skills:
-                            path_key = str(p)
-                            self._cached_mtimes[path_key] = mtime
-                            self._path_to_skill_name[path_key] = metadata.name
-                            # Root precedence: earlier root wins if not yet seen in this scan
-                            if metadata.name not in seen_skill_names:
-                                self._skills_by_name[metadata.name] = metadata
-                                seen_skill_names.add(metadata.name)
+                        self._register_parsed_skill(root, p, mtime, f.result(), seen_skill_names)
             else:
                 for root, p, mtime in files_to_parse:
-                    metadata = parse_skill_markdown(p, root)
-                    if metadata and metadata.name not in self.excluded_skills:
-                        path_key = str(p)
-                        self._cached_mtimes[path_key] = mtime
-                        self._path_to_skill_name[path_key] = metadata.name
-                        if metadata.name not in seen_skill_names:
-                            self._skills_by_name[metadata.name] = metadata
-                            seen_skill_names.add(metadata.name)
+                    self._register_parsed_skill(root, p, mtime, parse_skill_markdown(p, root), seen_skill_names)
 
         # Clean up deleted file path caches
         stale_paths = [p for p in self._cached_mtimes if p not in seen_paths]

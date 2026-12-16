@@ -63,45 +63,51 @@ PHASE_ALIASES: Dict[str, str] = {
 LIFECYCLE_PHASE_CATEGORY_MAP: Dict[str, Set[str]] = {
     "understanding": {
         "mentorship.learning", "orchestration.lead", "decision.review",
-        "architecture.system", "general", "agy.guide",
+        "architecture.system", "general", "agy.guide", "writing.prose",
     },
     "planning": {
         "orchestration.lead", "decision.review", "mentorship.learning",
         "architecture.system", "ui.design", "ui.reference", "backend.api",
         "db.primary", "security.blockchain", "devops.ci",
+        "engineering.workflow", "engineering.discipline", "research.experiment",
+        "writing.prose", "mobile.ios",
         "general", "agy.customization", "agy.guide",
     },
     "design": {
         "ui.design", "ui.taste", "ui.reference", "ui.marketing", "ui.product",
         "ui.component", "ui.frontend", "orchestration.lead", "decision.review",
-        "architecture.system", "general",
+        "architecture.system", "mobile.ios", "general",
     },
     "architecture": {
         "orchestration.lead", "decision.review", "mentorship.learning",
         "architecture.system", "backend.api", "db.primary", "security.blockchain",
-        "devops.ci", "general", "agy.customization", "agy.guide",
+        "devops.ci", "engineering.workflow", "engineering.discipline",
+        "general", "agy.customization", "agy.guide",
     },
     "implementation": {
         "ui.frontend", "ui.design", "ui.taste", "ui.marketing", "ui.product",
         "ui.cleanup", "ui.component", "ui.animation", "ui.polish", "ui.reference",
         "frontend.engineering", "frontend.react", "backend.api", "db.primary",
         "devops.ci", "security.blockchain", "ops.performance", "orchestration.lead",
-        "architecture.system", "general",
+        "architecture.system", "engineering.workflow", "engineering.discipline",
+        "engineering.principle", "research.experiment", "writing.prose", "mobile.ios",
+        "general",
         "agy.automation", "agy.ui", "agy.plugin", "agy.github", "agy.skills",
     },
     "verification": {
         "verification.qa", "quality.animation", "ops.performance",
-        "security.blockchain", "decision.review", "general",
+        "security.blockchain", "decision.review", "engineering.workflow",
+        "research.experiment", "mobile.ios", "general",
     },
     "review": {
         "decision.review", "orchestration.lead", "verification.qa",
         "quality.animation", "mentorship.learning", "security.blockchain",
-        "architecture.system",
+        "architecture.system", "engineering.discipline", "writing.prose",
     },
     "evaluation": {
         "decision.review", "orchestration.lead", "verification.qa",
         "quality.animation", "mentorship.learning", "security.blockchain",
-        "architecture.system",
+        "architecture.system", "research.experiment", "engineering.discipline",
     },
 }
 

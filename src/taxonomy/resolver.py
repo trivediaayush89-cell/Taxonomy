@@ -1037,8 +1037,21 @@ class SkillResolver:
         if gate_res.tier == 1:
             effective_max = min(effective_max, 1)
 
+        # On expanded catalogs (effective_max >= 4), reserve 2 slots for triad partners
+        # (e.g. Lead + QA) before backfilling remaining slots so large catalogs don't starve triads.
+        reserve_for_triad = (
+            2
+            if (
+                effective_enable_triad
+                and effective_max >= 4
+                and (gate_res.tier >= 2 or (force_route and gate_res.tier != 1))
+            )
+            else 0
+        )
+        initial_lexical_cap = max(1, effective_max - reserve_for_triad)
+
         for name in sorted_skill_names:
-            if len(selected_skills) >= effective_max:
+            if len(selected_skills) >= initial_lexical_cap:
                 break
             if name in conflicted_out or name in selected_names_set:
                 continue
@@ -1070,7 +1083,7 @@ class SkillResolver:
             new_prereqs = [p for p in prereqs if p.name not in selected_names_set]
 
             # Verify budget constraint: candidate + all unselected prerequisites must fit
-            if len(selected_skills) + len(new_prereqs) + 1 > effective_max:
+            if len(selected_skills) + len(new_prereqs) + 1 > initial_lexical_cap:
                 continue
 
             # Verify no prerequisites have conflicts or violate category locks
@@ -1183,6 +1196,8 @@ class SkillResolver:
                     break
                 if role_cat in locked_categories:
                     continue
+                if any(s.category == role_cat for s in selected_skills):
+                    continue
                 if role_cat in VISUAL_AUTHORITY_CATEGORIES and any(cat in locked_categories for cat in VISUAL_AUTHORITY_CATEGORIES):
                     continue
 
@@ -1217,8 +1232,10 @@ class SkillResolver:
                     valid_candidates.append(cand)
 
                 if valid_candidates:
+                    is_sentry_role = role_cat in ("verification.qa", "decision.review")
                     valid_candidates.sort(
                         key=lambda c: (
+                            0 if (is_sentry_role and is_protected_sentry(c, allow_override=effective_allow_sentry_override)) else 1,
                             -scores.get(c.name, 0.0),
                             -self._get_guarded_taste_bias(
                                 c,

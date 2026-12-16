@@ -431,6 +431,130 @@ class AntigravityAdapter(BaseAgentAdapter):
         )
 
 
+def _skill_md_posix_path(skill: SkillMetadata) -> Optional[str]:
+    if not skill.path:
+        return None
+    skill_file = skill.path if skill.path.name == "SKILL.md" else skill.path / "SKILL.md"
+    return skill_file.as_posix()
+
+
+def build_antigravity_hook_context(
+    result: ResolutionResult,
+    fallback_candidates: Optional[List[SkillMetadata]] = None,
+    max_total_bytes: int = 16000,
+    max_single_skill_bytes: int = 9000,
+) -> str:
+    """Build byte-bounded progressive disclosure instructions for Antigravity PreInvocation hooks."""
+    if result.shadow_mode or not result.selected_skills:
+        return ""
+
+    header = (
+        f"<taxonomy-dispatch tier=\"T{result.gate.tier}\" confidence=\"{result.confidence}\">\n"
+        "Follow these active specialist skills (ordered prerequisites -> lead -> verification)."
+    )
+    footer = "\n</taxonomy-dispatch>"
+    used_bytes = len((header + footer).encode("utf-8"))
+    parts: List[str] = [header]
+
+    for s in result.selected_skills:
+        skill_path = _skill_md_posix_path(s)
+        prov = f" ({s.provenance})" if getattr(s, "provenance", None) else ""
+        meta_lines = [
+            f"\n\n### Active Skill: `{s.name}` [{s.category}]{prov}",
+            f"- **Description**: {s.description}",
+        ]
+        if skill_path:
+            meta_lines.append(f"- **Path**: `{skill_path}`")
+        meta_block = "\n".join(meta_lines)
+        meta_bytes = len(meta_block.encode("utf-8"))
+
+        instructions = s.get_full_instructions()
+        body_bytes = len(instructions.encode("utf-8")) if instructions else 0
+        inline_block = f"{meta_block}\n\n{instructions}" if instructions else meta_block
+        inline_bytes = len(inline_block.encode("utf-8"))
+
+        if instructions and body_bytes <= max_single_skill_bytes and (used_bytes + inline_bytes) <= max_total_bytes:
+            parts.append(inline_block)
+            used_bytes += inline_bytes
+        else:
+            pointer = (
+                f"{meta_block}\n- **Runbook**: Read full runbook before acting: `read_file(\"{skill_path}\")`"
+                if skill_path
+                else meta_block
+            )
+            pointer_bytes = len(pointer.encode("utf-8"))
+            if (used_bytes + pointer_bytes) <= max_total_bytes or len(parts) == 1:
+                parts.append(pointer)
+                used_bytes += pointer_bytes
+
+    if fallback_candidates:
+        sel_names = {sel.name for sel in result.selected_skills}
+        fb_lines: List[str] = []
+        for alt in fallback_candidates:
+            if alt.name in sel_names or getattr(alt, "status", "active") == "deprecated":
+                continue
+            alt_path = _skill_md_posix_path(alt)
+            loc = f" (`{alt_path}`)" if alt_path else ""
+            fb_lines.append(f"- **{alt.name}** [{alt.category}]: {alt.description}{loc}")
+            if len(fb_lines) >= 3:
+                break
+        if fb_lines:
+            fb_block = "\n\n### Runner-Up Specialists (Read on Request)\n" + "\n".join(fb_lines)
+            fb_bytes = len(fb_block.encode("utf-8"))
+            if (used_bytes + fb_bytes) <= max_total_bytes:
+                parts.append(fb_block)
+
+    parts.append(footer)
+    return "".join(parts)
+
+
+class AntigravityHookAdapter(BaseAgentAdapter):
+    """Adapter emitting native Antigravity PreInvocation hooks.json JSON payloads."""
+
+    agent_name = "antigravity-hook"
+    aliases = ["agy-hook", "antigravity-pre-invocation"]
+
+    def build_payload(
+        self,
+        result: ResolutionResult,
+        prompt: str,
+        fallback_candidates: Optional[List[SkillMetadata]] = None,
+    ) -> AdapterPayload:
+        context = build_antigravity_hook_context(result, fallback_candidates)
+        selected_names = [s.name for s in result.selected_skills]
+
+        raw_payload: Dict[str, Any] = {}
+        if context:
+            raw_payload = {
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": context,
+                        }
+                    }
+                ],
+                "terminationBehavior": "",
+            }
+
+        summaries = [s.to_summary() for s in (fallback_candidates or [])]
+        bodies = {s.name: s.get_full_instructions() for s in result.selected_skills}
+
+        return AdapterPayload(
+            agent=self.agent_name,
+            prompt=prompt,
+            resolution=result,
+            additional_context=context,
+            raw_payload=raw_payload,
+            selected_skill_names=selected_names,
+            candidate_summaries=summaries,
+            instruction_bodies=bodies,
+            shadow_mode=result.shadow_mode,
+        )
+
+    def format_output(self, payload: AdapterPayload, as_json: bool = False) -> str:
+        return json.dumps(payload.raw_payload or {}, indent=2)
+
+
 class GenericAdapter(BaseAgentAdapter):
     """Standard generic JSON / Markdown progressive disclosure adapter."""
 
@@ -478,6 +602,7 @@ _ADAPTER_REGISTRY: Dict[str, BaseAgentAdapter] = {
     "mcp": MCPAdapter(),
     "openai": OpenAIAdapter(),
     "antigravity": AntigravityAdapter(),
+    "antigravity-hook": AntigravityHookAdapter(),
     "generic": GenericAdapter(),
 }
 

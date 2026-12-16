@@ -9,7 +9,7 @@ Decouples core engine from hardcoded personal skill names, local paths, and envi
 
 import os
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, Optional, Set, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 
 # =====================================================================
@@ -223,19 +223,99 @@ def register_meta_skill(skill_name: str) -> None:
         _ACTIVE_META_SKILLS.add(clean)
 
 
+def _extract_name_and_category(skill: Union[str, Any]) -> Optional[Tuple[str, str]]:
+    """Extract normalized (name, category) from a skill name string or metadata object."""
+    if isinstance(skill, str):
+        return skill.strip().lower(), ""
+    if hasattr(skill, "name"):
+        return str(skill.name).strip().lower(), str(getattr(skill, "category", "")).strip().lower()
+    return None
+
+
+def _strip_pack_prefix(name: str) -> str:
+    return name.split(":", 1)[1] if ":" in name else name
+
+
 def is_meta_skill(skill: Union[str, Any]) -> bool:
     """Check if a skill belongs to the meta/platform tooling registry."""
-    if isinstance(skill, str):
-        name = skill.strip().lower()
-        cat = ""
-    elif hasattr(skill, "name"):
-        name = str(skill.name).strip().lower()
-        cat = str(getattr(skill, "category", "")).strip().lower()
-    else:
+    extracted = _extract_name_and_category(skill)
+    if extracted is None:
         return False
-
-    if name in _ACTIVE_META_SKILLS or name.startswith(("agy-", "antigravity-")):
+    name, cat = extracted
+    base_name = _strip_pack_prefix(name)
+    if name in _ACTIVE_META_SKILLS or base_name in _ACTIVE_META_SKILLS or base_name.startswith(("agy-", "antigravity-")):
         return True
     if cat and cat in _ACTIVE_META_CATEGORIES:
+        return True
+    return False
+
+
+# =====================================================================
+# 5. Opt-In Utility & Micro-Principle Registry
+# =====================================================================
+
+DEFAULT_OPT_IN_CATEGORIES: FrozenSet[str] = frozenset({
+    "engineering.principle",
+})
+
+DEFAULT_OPT_IN_SKILL_NAMES: FrozenSet[str] = frozenset({
+    "gstack-freeze",
+    "gstack-unfreeze",
+    "gstack-setup-browser-cookies",
+    "gstack-skillify",
+    "gstack-write-skill",
+})
+
+DEFAULT_OPT_IN_PREFIXES: Tuple[str, ...] = ("principle-",)
+
+_ACTIVE_OPT_IN_CATEGORIES: Set[str] = set(DEFAULT_OPT_IN_CATEGORIES)
+_ACTIVE_OPT_IN_SKILLS: Set[str] = set(DEFAULT_OPT_IN_SKILL_NAMES)
+
+
+def get_opt_in_skills() -> Set[str]:
+    """Return currently registered opt-in utility skill names."""
+    return set(_ACTIVE_OPT_IN_SKILLS)
+
+
+def register_opt_in_skill(skill_name: str) -> None:
+    """Register an additional skill name as opt-in only."""
+    clean = skill_name.strip().lower()
+    if clean:
+        _ACTIVE_OPT_IN_SKILLS.add(clean)
+
+
+def get_opt_in_categories() -> Set[str]:
+    """Return currently registered opt-in skill categories."""
+    return set(_ACTIVE_OPT_IN_CATEGORIES)
+
+
+def register_opt_in_category(category: str) -> None:
+    """Register an additional category as opt-in only."""
+    clean = category.strip().lower()
+    if clean:
+        _ACTIVE_OPT_IN_CATEGORIES.add(clean)
+
+
+def reset_opt_in_registry() -> None:
+    """Reset the opt-in utility and micro-principle registry to system defaults."""
+    global _ACTIVE_OPT_IN_CATEGORIES, _ACTIVE_OPT_IN_SKILLS
+    _ACTIVE_OPT_IN_CATEGORIES = set(DEFAULT_OPT_IN_CATEGORIES)
+    _ACTIVE_OPT_IN_SKILLS = set(DEFAULT_OPT_IN_SKILL_NAMES)
+
+
+def is_opt_in_skill(skill: Union[str, Any]) -> bool:
+    """Check if a skill requires explicit opt-in invocation (niche utility or micro-principle)."""
+    extracted = _extract_name_and_category(skill)
+    if extracted is None:
+        return False
+    name, cat = extracted
+    base_name = _strip_pack_prefix(name)
+    if (
+        name in _ACTIVE_OPT_IN_SKILLS
+        or base_name in _ACTIVE_OPT_IN_SKILLS
+        or base_name.startswith(DEFAULT_OPT_IN_PREFIXES)
+    ):
+        return True
+    if cat and cat in _ACTIVE_OPT_IN_CATEGORIES:
         return True
     return False

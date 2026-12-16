@@ -307,7 +307,7 @@ The CLI registers **18 subcommands** (17 core commands plus the `workbench` alia
 
 ## Test Suite
 
-Run the full evaluation suite across all **258** checks (**257** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, and scale tests plus **1** live 2-tier stack golden eval):
+Run the full evaluation suite across all **263** checks (**261** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, hardening, and scale tests plus **2** live 2-tier stack evals):
 
 ```bash
 pytest -v

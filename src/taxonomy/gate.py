@@ -99,6 +99,20 @@ DOMAIN_PATTERNS = [
         r"retrospective|retro|diagnose|statechart|ship pr|ship this|gstack-ship)\b",
         re.I,
     ),
+    # Explicit leading /slash invocation (excluding filesystem paths like /etc/hosts) and natural-language pool triggers
+    re.compile(
+        r"^\s*/[a-zA-Z][a-zA-Z0-9_-]{1,63}(?![/.\w-])"
+        r"|\blocalhost(?::\d+)?\b|\b127\.0\.0\.1(?::\d+)?\b"
+        r"|\bpdf\s+(?:report|document|file|export|generation|template)\b"
+        r"|\b(?:make|create|generate|build|export|render|save|turn|convert)\b[^.!?\n]{0,30}\bpdf\b"
+        r"|\b(?:release\s+docs?|docs?\s+after\s+shipping|document\s+(?:this\s+)?release|changelog|ship(?:ping|ped)\s+(?:this\s+)?release)\b"
+        r"|\b(?:what\s+(?:we|our\s+team|the\s+team)\s+shipped|team\s+shipped|shipped\s+(?:this\s+week|last\s+week|recently))\b"
+        r"|\b(?:before\s+(?:i\s+start\s+|we\s+start\s+)?coding|before\s+(?:writing|i\s+write|we\s+write)\s+(?:any\s+)?code|before\s+implementing)\b"
+        r"|\b(?:hand[\s-]+off|another\s+agent\s+can\s+continue|(?:next|fresh)\s+(?:agent|session)\s+(?:can|to)\s+continue|"
+        r"compact\s+(?:this|the)\s+(?:chat|session|conversation)\s+so\b|"
+        r"summarize\s+(?:this\s+)?(?:chat|session|conversation)\s+(?:for|so)\s+(?:another|the\s+next)\s+agent)\b",
+        re.I,
+    ),
 ]
 
 # Single pre-compiled alternation matching DOMAIN_PATTERNS in one pass (keeps 2048-char gating sub-millisecond)

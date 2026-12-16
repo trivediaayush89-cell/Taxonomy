@@ -11,7 +11,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional
 
-_LEADING_SLASH_RE = re.compile(r"^\s*/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})\b")
+_SLASH_COMMAND_RE = re.compile(r"(?:^|[\s\"'`(\[{])/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![/.\w-])")
 _MAX_STATE_ENTRIES = 100
 
 
@@ -80,22 +80,20 @@ def _extract_prompt_and_workspace(payload: Dict[str, Any]) -> tuple[str, Optiona
 
 
 def _resolve_slash_prefer(prompt: str, indexer: Any) -> Optional[str]:
-    m = _LEADING_SLASH_RE.match(prompt)
-    if not m:
-        return None
-    token = m.group(1).lower()
-    candidates = [
-        token,
-        f"gstack-{token}",
-        f"pstack-{token}",
-        f"mstack-{token}",
-        f"astack-{token}",
-        f"karpathy-{token}",
-    ]
-    for cand in candidates:
-        sk = indexer.get_skill(cand)
-        if sk is not None and getattr(sk, "status", "active") != "deprecated":
-            return sk.name
+    for m in _SLASH_COMMAND_RE.finditer(prompt):
+        token = m.group(1).lower()
+        candidates = [
+            token,
+            f"gstack-{token}",
+            f"pstack-{token}",
+            f"mstack-{token}",
+            f"astack-{token}",
+            f"karpathy-{token}",
+        ]
+        for cand in candidates:
+            sk = indexer.get_skill(cand)
+            if sk is not None and getattr(sk, "status", "active") != "deprecated":
+                return sk.name
     return None
 
 

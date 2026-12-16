@@ -95,7 +95,14 @@ BACKEND_ONLY_SIGNALS = frozenset({
     "webhook", "webhooks", "retries", "backoff", "idempotent", "protobuf", "queue", "worker",
 })
 
-from taxonomy.registry import get_meta_categories, is_protected_sentry, get_protected_sentries, is_meta_skill
+from taxonomy.registry import (
+    get_meta_categories,
+    get_opt_in_categories,
+    get_protected_sentries,
+    is_meta_skill,
+    is_opt_in_skill,
+    is_protected_sentry,
+)
 
 UI_CATEGORY_PREFIXES = ("ui.", "frontend.", "quality.animation")
 
@@ -289,8 +296,14 @@ from taxonomy.lifecycle import (
 PHASE_CATEGORY_MAP = LIFECYCLE_PHASE_CATEGORY_MAP
 
 
+_SLASH_TOKEN_RE = re.compile(r"(?:^|[\s\"'`(\[{])/([a-z0-9][a-z0-9_-]{0,63})(?![/.\w-])", re.IGNORECASE)
+_SLASH_PACK_PREFIXES = ("gstack-", "pstack-", "mstack-", "astack-", "karpathy-")
+
 DEFAULT_SCORE_DROPOFF_RATIO = 0.48
-HIGH_CONFIDENCE_REL_MARGIN = 0.28
+LARGE_CATALOG_MIN_DOCS = 27
+HIGH_CONFIDENCE_MIN_SCORE_LARGE = 18.0
+HIGH_CONFIDENCE_REL_MARGIN_LARGE = 0.35
+HIGH_CONFIDENCE_REL_MARGIN_SMALL = 0.28
 HIGH_CONFIDENCE_ABS_MARGIN_LARGE = 2.0
 HIGH_CONFIDENCE_ABS_MARGIN_SMALL = 0.35
 
@@ -387,6 +400,33 @@ def _extract_context_enrichment(
     return " ".join(tokens).strip()
 
 
+def _is_direct_name_match(
+    compiled: _CompiledSkillTokens,
+    prompt_words: Set[str],
+    lower_prompt: str,
+) -> bool:
+    base_name = compiled.name_lower.split(":", 1)[-1]
+    return (
+        compiled.name_lower in prompt_words
+        or compiled.name_spaced in lower_prompt
+        or base_name in prompt_words
+        or base_name.replace("-", " ") in lower_prompt
+    )
+
+
+def _is_explicit_slash_target(skill_name: str, slash_tokens: Set[str]) -> bool:
+    """Return True if an explicit /slash token in the prompt targets this skill."""
+    if not slash_tokens:
+        return False
+    base_name = skill_name.lower().split(":", 1)[-1]
+    if base_name in slash_tokens:
+        return True
+    for prefix in _SLASH_PACK_PREFIXES:
+        if base_name.startswith(prefix) and base_name[len(prefix):] in slash_tokens:
+            return True
+    return False
+
+
 def compute_abstention_threshold(catalog_n: int, base_threshold: float = 3.0) -> float:
     """Compute logarithmic abstention threshold scaled across tiny and large skill catalogs.
 
@@ -397,9 +437,9 @@ def compute_abstention_threshold(catalog_n: int, base_threshold: float = 3.0) ->
       ~4.99 at N=1,000, ~5.87 at N=5,000).
     """
     n = max(1, int(catalog_n))
-    if n <= 27:
+    if n <= LARGE_CATALOG_MIN_DOCS:
         return round(min(base_threshold, max(1.5, 1.0 + math.log(n))), 2)
-    return round(base_threshold + 0.55 * math.log(n / 27.0), 2)
+    return round(base_threshold + 0.55 * math.log(n / float(LARGE_CATALOG_MIN_DOCS)), 2)
 
 
 def compute_dynamic_budget(total_skills: int) -> int:
@@ -565,6 +605,58 @@ class SkillResolver:
         ):
             return True
         if skill.name == "gstack-ci-audit" and not getattr(active_fp, "has_github_workflows", False):
+            return True
+        return False
+
+    def _is_opt_in_allowed(
+        self,
+        skill: SkillMetadata,
+        prompt_words: Set[str],
+        lower_prompt: str,
+        slash_tokens: Set[str],
+        direct_name_match: bool,
+        direct_prefer: Set[str],
+    ) -> bool:
+        """Restrict hyper-niche utilities and micro-principles unless explicitly invoked."""
+        if not is_opt_in_skill(skill):
+            return True
+        if skill.name in direct_prefer or direct_name_match or _is_explicit_slash_target(skill.name, slash_tokens):
+            return True
+        base_name = skill.name.lower().split(":", 1)[-1]
+        if base_name in prompt_words or base_name.replace("-", " ") in lower_prompt:
+            return True
+        if base_name.startswith("gstack-"):
+            short_name = base_name[len("gstack-"):]
+            if "-" in short_name and short_name in prompt_words:
+                return True
+            if short_name == "setup-browser-cookies" and re.search(r"\bsetup browser cookies\b", lower_prompt):
+                return True
+        if base_name.startswith("principle-") or skill.category.lower().strip() in get_opt_in_categories():
+            if re.search(r"\b(?:pstack|poteto)\s+principles?\b", lower_prompt):
+                return True
+        return False
+
+    def _is_candidate_blocked(
+        self,
+        skill: SkillMetadata,
+        compiled: _CompiledSkillTokens,
+        active_fp: Optional[Any],
+        suppress_ui_categories: bool,
+        has_agy_meta_signal: bool,
+        prompt_words: Set[str],
+        lower_prompt: str,
+        slash_tokens: Set[str],
+        direct_name_match: bool,
+        direct_prefer: Set[str],
+    ) -> bool:
+        """Shared eligibility filter across scoring, triad pairing, and backfill passes."""
+        if self._is_repo_incompatible(skill, active_fp, direct_name_match, direct_prefer):
+            return True
+        if not self._is_opt_in_allowed(skill, prompt_words, lower_prompt, slash_tokens, direct_name_match, direct_prefer):
+            return True
+        if suppress_ui_categories and not direct_name_match and compiled.is_ui_skill:
+            return True
+        if compiled.is_meta and not has_agy_meta_signal and not direct_name_match:
             return True
         return False
 
@@ -744,6 +836,7 @@ class SkillResolver:
 
         # Step 2: Code-aware tokenization preserving technical identifiers, frameworks, and context
         lower_prompt = effective_prompt.lower()
+        slash_tokens = {m.group(1).lower() for m in _SLASH_TOKEN_RE.finditer(lower_prompt)}
         prompt_words, prompt_stems = tokenize_code_aware(effective_prompt)
 
         # Domain Negative Selection: if prompt has pure backend/systems signals and zero UI/frontend signals,
@@ -853,19 +946,23 @@ class SkillResolver:
                 continue
 
             compiled = self._get_compiled(skill)
-            direct_name_match = compiled.name_lower in prompt_words or compiled.name_spaced in lower_prompt
+            direct_name_match = _is_direct_name_match(compiled, prompt_words, lower_prompt)
 
-            if self._is_repo_incompatible(skill, active_fp, direct_name_match, direct_prefer):
+            if self._is_candidate_blocked(
+                skill,
+                compiled,
+                active_fp,
+                suppress_ui_categories,
+                has_agy_meta_signal,
+                prompt_words,
+                lower_prompt,
+                slash_tokens,
+                direct_name_match,
+                direct_prefer,
+            ):
                 continue
 
             is_ui_skill = compiled.is_ui_skill
-
-            if suppress_ui_categories and not direct_name_match:
-                if is_ui_skill:
-                    continue
-
-            if compiled.is_meta and not has_agy_meta_signal and not direct_name_match:
-                continue
 
             score = bm25_scores.get(skill.name, 0.0)
             if soft_suppress_ui and is_ui_skill and not direct_name_match:
@@ -1028,21 +1125,26 @@ class SkillResolver:
         # taste/efficacy biases or avoided skills cannot push a zero/weak BM25 match across the gate.
         top_lexical_base = max((lexical_base_scores.get(n, 0.0) for n in scores), default=0.0)
         has_direct_prefer = bool(direct_prefer and any(p in scores for p in direct_prefer))
-        effective_signal = top_score if has_direct_prefer else top_lexical_base
+        has_explicit_slash = bool(slash_tokens and any(_is_explicit_slash_target(n, slash_tokens) for n in scores))
+        has_explicit_override = has_direct_prefer or has_explicit_slash
+        effective_signal = top_score if has_explicit_override else top_lexical_base
 
         # Scale minimum confidence threshold across both small (N < 8) and large (N > 27) catalogs
         catalog_n = max(1, len(all_skills))
         effective_threshold = compute_abstention_threshold(catalog_n, min_confidence_threshold)
         high_threshold = round(max(effective_threshold + 1.5, min(4.5, 2.0 + math.log(catalog_n))), 2)
-        min_abs_margin = HIGH_CONFIDENCE_ABS_MARGIN_LARGE if catalog_n > 27 else HIGH_CONFIDENCE_ABS_MARGIN_SMALL
+        is_large_catalog = catalog_n > LARGE_CATALOG_MIN_DOCS
+        direct_min_score = max(high_threshold, HIGH_CONFIDENCE_MIN_SCORE_LARGE) if is_large_catalog else high_threshold
+        min_rel_margin = HIGH_CONFIDENCE_REL_MARGIN_LARGE if is_large_catalog else HIGH_CONFIDENCE_REL_MARGIN_SMALL
+        min_abs_margin = HIGH_CONFIDENCE_ABS_MARGIN_LARGE if is_large_catalog else HIGH_CONFIDENCE_ABS_MARGIN_SMALL
 
-        if has_direct_prefer:
+        if has_explicit_override:
             confidence = "high"
             confidence_score = 1.0
             dispatch_mode = "direct"
-        elif effective_signal >= high_threshold and (
+        elif effective_signal >= direct_min_score and (
             len(sorted_scores_desc) == 1
-            or (relative_margin >= HIGH_CONFIDENCE_REL_MARGIN and margin >= min_abs_margin)
+            or (relative_margin >= min_rel_margin and margin >= min_abs_margin)
         ):
             confidence = "high"
             confidence_score = round(min(1.0, 0.80 + (relative_margin * 0.20)), 2)
@@ -1250,12 +1352,29 @@ class SkillResolver:
                     break
                 if role_cat in locked_categories:
                     continue
-                if any(s.category == role_cat for s in selected_skills):
+                has_role_cat = any(s.category == role_cat for s in selected_skills)
+                needs_qa_sentry = (
+                    role_cat == "verification.qa"
+                    and not any(
+                        s.category == role_cat
+                        and is_protected_sentry(s, allow_override=effective_allow_sentry_override)
+                        for s in selected_skills
+                    )
+                )
+                if has_role_cat and not needs_qa_sentry:
                     continue
                 if role_cat in VISUAL_AUTHORITY_CATEGORIES and any(cat in locked_categories for cat in VISUAL_AUTHORITY_CATEGORIES):
                     continue
 
-                candidates = [s for s in all_skills if s.category == role_cat and s.status != "deprecated"]
+                candidates = [
+                    s for s in all_skills
+                    if s.category == role_cat
+                    and s.status != "deprecated"
+                    and (
+                        not has_role_cat
+                        or is_protected_sentry(s, allow_override=effective_allow_sentry_override)
+                    )
+                ]
                 valid_candidates = []
                 for cand in candidates:
                     if cand.name in selected_names_set or cand.name in conflicted_out or self._is_skill_trust_blocked(cand):
@@ -1272,22 +1391,22 @@ class SkillResolver:
                         and not cand_immune
                     ):
                         continue
-                    # Guardrail 3: Strict Domain Negative Selection
-                    is_ui_cand = (
-                        cand.category.startswith(UI_CATEGORY_PREFIXES)
-                        or any(t.lower() in ("ui", "frontend", "css", "tailwind", "ux") for t in cand.tags)
-                    )
-                    if suppress_ui_categories and is_ui_cand:
-                        continue
                     if phase_categories and cand.category not in phase_categories:
                         continue
-                    if is_meta_skill(cand) and not has_agy_meta_signal and not (cand.name.lower() in prompt_words):
-                        continue
-                    cand_direct = (
-                        cand.name.lower() in prompt_words
-                        or cand.name.lower().replace("-", " ") in lower_prompt
-                    )
-                    if self._is_repo_incompatible(cand, active_fp, cand_direct, direct_prefer):
+                    cand_compiled = self._get_compiled(cand)
+                    cand_direct = _is_direct_name_match(cand_compiled, prompt_words, lower_prompt)
+                    if self._is_candidate_blocked(
+                        cand,
+                        cand_compiled,
+                        active_fp,
+                        suppress_ui_categories,
+                        has_agy_meta_signal,
+                        prompt_words,
+                        lower_prompt,
+                        slash_tokens,
+                        cand_direct,
+                        direct_prefer,
+                    ):
                         continue
                     valid_candidates.append(cand)
 
@@ -1443,19 +1562,20 @@ class SkillResolver:
                 if any(name in sel.conflicts_with or sel.name in cand.conflicts_with for sel in selected_skills):
                     conflicted_out.add(name)
                     continue
-                is_ui_cand = (
-                    cand.category.startswith(UI_CATEGORY_PREFIXES)
-                    or any(t.lower() in ("ui", "frontend", "css", "tailwind", "ux") for t in cand.tags)
-                )
-                if suppress_ui_categories and is_ui_cand:
-                    continue
-                if is_meta_skill(cand) and not has_agy_meta_signal and not (cand.name.lower() in prompt_words):
-                    continue
-                cand_direct = (
-                    cand.name.lower() in prompt_words
-                    or cand.name.lower().replace("-", " ") in lower_prompt
-                )
-                if self._is_repo_incompatible(cand, active_fp, cand_direct, direct_prefer):
+                cand_compiled = self._get_compiled(cand)
+                cand_direct = _is_direct_name_match(cand_compiled, prompt_words, lower_prompt)
+                if self._is_candidate_blocked(
+                    cand,
+                    cand_compiled,
+                    active_fp,
+                    suppress_ui_categories,
+                    has_agy_meta_signal,
+                    prompt_words,
+                    lower_prompt,
+                    slash_tokens,
+                    cand_direct,
+                    direct_prefer,
+                ):
                     continue
                 selected_skills.append(cand)
                 selected_names_set.add(name)

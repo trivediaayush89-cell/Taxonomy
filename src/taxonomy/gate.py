@@ -2,7 +2,7 @@
 
 import re
 import time
-from typing import Optional, Set
+from typing import Any, Optional, Set
 
 from taxonomy.models import GateResult
 
@@ -19,12 +19,17 @@ CASUAL_EXACT_MATCHES = frozenset({
 CASUAL_PREFIXES = (
     "hey ", "hello ", "hi ", "thanks", "thank you", "what time is it",
     "what is the capital", "can you recommend a good book", "nevermind",
-    "yes, please", "yes please", "sure, go ahead"
+    "yes, please", "yes please", "sure, go ahead", "goodbye", "bye ",
 )
 
 # Metaphoric or casual phrases that contain engineering words but should NOT trigger heavy routing (Tier 0)
 CASUAL_METAPHOR_PATTERNS = [
-    re.compile(r"\b(?:build|scaffold|implement|create|design|make) (?:a|an) (?:\w+ ){0,5}(?:habit|analogy|metaphor|relationship|bridge|sandwich|poem|song|story|joke|pun|prank|meme|grocery list|birthday card|recipe|workout)\b", re.I),
+    re.compile(
+        r"\b(?:build|scaffold|implement|create|design|make|plan) (?:a|an) (?:\w+ ){0,5}"
+        r"(?:habit|analogy|metaphor|relationship|bridge|sandwich|poem|song|story|joke|pun|prank|meme|"
+        r"grocery list|birthday card|recipe|workout|film|movie|wall|dinner|party|vacation)\b",
+        re.I,
+    ),
     re.compile(r"\b(?:what is|favorite) feature\b", re.I),
 ]
 
@@ -161,12 +166,17 @@ TECH_CONTEXT_NOUNS = frozenset({
 class CompoundGate:
     """Sub-millisecond prompt complexity gating engine with optional intent cluster fallback."""
 
-    def __init__(self, enable_semantic_fallback: bool = True, route_tier_1: bool = False):
+    def __init__(
+        self,
+        enable_semantic_fallback: bool = True,
+        route_tier_1: bool = False,
+        semantic_provider: Optional[Any] = None,
+    ):
         self.enable_semantic_fallback = enable_semantic_fallback
         self.route_tier_1 = route_tier_1
         if enable_semantic_fallback:
             from taxonomy.semantic_gate import IntentClusterFallbackGate
-            self._semantic_fallback = IntentClusterFallbackGate()
+            self._semantic_fallback = IntentClusterFallbackGate(semantic_provider=semantic_provider)
         else:
             self._semantic_fallback = None
 

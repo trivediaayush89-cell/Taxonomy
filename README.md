@@ -2,13 +2,13 @@
 
 A high-performance, deterministic skill taxonomy indexer, gated lifecycle dispatcher, and complementary pod assembler for AI agent workspaces (such as Claude Code, Cursor, MCP, OpenAI, and Google Antigravity).
 
-Designed to manage **100+ to 5,000+ skills** without context window bloat, LLM routing token taxes, or single-point-of-failure routing. Uses a single lightweight runtime dependency (`pyyaml>=6.0`) with zero external vector DB, embedding, or LLM API calls.
+Designed to manage **100+ to 5,000+ skills** without context window bloat, LLM routing token taxes, or single-point-of-failure routing. Uses a single lightweight runtime dependency (`pyyaml>=6.0`) with zero external vector DB, embedding, or LLM API calls by default (plus an optional lazy local embedding fallback via `TAXONOMY_SEMANTIC_BACKEND` for `fastembed`, `sentence-transformers`, or loopback Ollama).
 
 ---
 
 ## Key Highlights
 
-- **Sub-Millisecond Gate ($< 0.05\text{ ms}$)**: Evaluates prompts in pure Python regex and word boundaries to bypass casual chat, greetings, and single-line typo fixes without touching an LLM.
+- **Sub-Millisecond Gate ($< 0.05\text{ ms}$) + Soft BM25F Rescue**: Evaluates prompts in pure Python regex and word boundaries to veto casual chat, greetings, metaphors, explanations, and single-line typo fixes in $< 0.05\text{ ms}$. Unmatched prompts that clear all vetoes pass through a catalog-driven Soft BM25F Rescue Gate (supporting `SKILL.md` positive trigger sections and zero-bloat developer concept expansion) so new skill packs route without hand-written gate regexes, while an optional lazy `SkillSemanticProvider` (`TAXONOMY_SEMANTIC_BACKEND`, disabled by default) stays strictly opt-in.
 - **Zero LLM Routing Tokens**: Deterministic routing consumes 0 LLM tokens (\$0.00). Including selected Level-3 bodies plus up to 3 Level-2 runner-up recovery cards, live benchmarks show **72.49% token savings vs. Progressive Discovery** across the 163-prompt dataset (**63.75%** on routed-only prompts) and **93.24% vs. Naive full-catalog injection**.
 - **Zero Drift (Single Source of Truth)**: Auto-indexes category, tags, requirements, and conflict metadata directly from `SKILL.md` YAML frontmatter. No hand-maintained JSON registries to fall out of sync.
 - **$O(1)$ In-Memory Cache with Composite Manifest Invalidation**: Fast disk scans check file modification times before reading, with composite manifest tokens detecting edits inside monorepo packages.
@@ -307,7 +307,7 @@ The CLI registers **18 subcommands** (17 core commands plus the `workbench` alia
 
 ## Test Suite
 
-Run the full evaluation suite across all **263** checks (**261** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, hardening, and scale tests plus **2** live 2-tier stack evals):
+Run the full evaluation suite across all **268** checks (**265** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, hardening, soft-rescue, and scale tests plus **3** live 2-tier stack evals):
 
 ```bash
 pytest -v

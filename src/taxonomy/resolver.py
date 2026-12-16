@@ -11,7 +11,7 @@ import time
 from collections import defaultdict
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
-from taxonomy.bm25 import BM25Index
+from taxonomy.bm25 import BM25Index, STOP_WORDS
 from taxonomy.gate import CompoundGate
 from taxonomy.indexer import SkillIndexer
 from taxonomy.models import GateResult, ResolutionResult, SkillMetadata, SkillScore
@@ -19,6 +19,7 @@ from taxonomy.security import SkillApprovalStore, get_default_approvals_path
 from taxonomy.taste import TasteProfile, load_taste_profile
 from taxonomy.efficacy import EfficacyTracker
 from taxonomy.dag import CyclicDependencyError, SkillDAG
+from taxonomy.query_expansion import expand_dev_query
 
 VISUAL_AUTHORITY_CATEGORIES: FrozenSet[str] = frozenset({
     "ui.marketing", "ui.product", "ui.cleanup", "ui.taste", "ui.design",
@@ -26,26 +27,6 @@ VISUAL_AUTHORITY_CATEGORIES: FrozenSet[str] = frozenset({
 
 DEFAULT_EXCLUSIVE_CATEGORIES: FrozenSet[str] = frozenset({
     "ui.marketing", "ui.product", "ui.cleanup", "ui.taste", "ui.design",
-})
-
-STOP_WORDS = frozenset({
-    "a", "about", "above", "after", "again", "against", "all", "am", "an", "and",
-    "any", "are", "aren't", "as", "at", "be", "because", "been", "before", "being",
-    "below", "between", "both", "but", "by", "can", "can't", "cannot", "could",
-    "did", "do", "does", "doing", "don't", "down", "during", "each", "few", "for",
-    "from", "further", "had", "has", "have", "having", "he", "her", "here", "hers",
-    "herself", "him", "himself", "his", "how", "i", "if", "in", "into", "is", "it",
-    "its", "itself", "let's", "me", "more", "most", "my", "myself", "no", "nor",
-    "not", "of", "off", "on", "once", "only", "or", "other", "ought", "our", "ours",
-    "ourselves", "out", "over", "own", "same", "she", "should", "so", "some", "such",
-    "than", "that", "the", "their", "theirs", "them", "themselves", "then", "there",
-    "these", "they", "this", "those", "through", "to", "too", "under", "until", "up",
-    "very", "was", "we", "were", "what", "when", "where", "which", "while", "who",
-    "whom", "why", "with", "won't", "would", "you", "your", "yours", "yourself",
-    "use", "when", "skip", "before", "after", "any", "every", "across",
-    "run", "running", "make", "get", "set", "put", "new", "start", "starting", "proposed",
-    "build", "building", "create", "creating", "work", "working", "want", "wants",
-    "need", "needs", "help", "helps", "using", "used", "also", "like", "other",
 })
 
 GENERIC_NAME_PARTS = frozenset({
@@ -56,7 +37,7 @@ GENERIC_NAME_PARTS = frozenset({
 })
 
 NEGATIVE_CLAUSE_REGEX = re.compile(
-    r"(?:not for|skip for|skip it for|don't use for|do not use for|never use for|"
+    r"(?:not for|skip for|skip it for|(?:don't|do not|never) use (?:for|when)|"
     r"for critiquing existing|for auditing a whole)[^.;]*",
     re.IGNORECASE,
 )
@@ -159,6 +140,8 @@ def normalize_stem(word: str) -> str:
         return w
     if w in ("juror", "jurors", "juries"):
         return "jury"
+    if w in ("comment", "comments"):
+        return "comment"
     for suffix in ("ing", "tion", "tions", "ment", "ments", "ers", "er", "ies", "es", "ed", "s"):
         if w.endswith(suffix) and len(w) - len(suffix) >= 3:
             stem = w[:-len(suffix)]
@@ -306,6 +289,10 @@ HIGH_CONFIDENCE_REL_MARGIN_LARGE = 0.35
 HIGH_CONFIDENCE_REL_MARGIN_SMALL = 0.28
 HIGH_CONFIDENCE_ABS_MARGIN_LARGE = 2.0
 HIGH_CONFIDENCE_ABS_MARGIN_SMALL = 0.35
+SOFT_RESCUE_MIN_HITS = 2
+SOFT_RESCUE_MIN_SCORE_LARGE = 10.5
+SOFT_RESCUE_MIN_SCORE_SMALL = 8.5
+SEMANTIC_RESCUE_MIN_SIMILARITY = 0.58
 
 STRONG_EXPLICIT_UI_SIGNALS = frozenset({
     "ui", "ux", "frontend", "front-end", "react", "nextjs", "next-js", "vue", "svelte",
@@ -481,6 +468,9 @@ COMPLEMENTARY_DOMAIN_ROLES: Dict[str, Tuple[str, ...]] = {
 }
 
 
+_AUTO_SEMANTIC_PROVIDER = object()
+
+
 class SkillResolver:
     """Evaluates prompts through the gate and resolves ranked skills from the index."""
 
@@ -500,9 +490,24 @@ class SkillResolver:
         fingerprint: Optional[Any] = None,
         approval_store: Optional[SkillApprovalStore] = None,
         require_skill_approval: Optional[bool] = None,
+        semantic_provider: Any = _AUTO_SEMANTIC_PROVIDER,
     ):
         self.indexer = indexer
-        self.gate = CompoundGate(route_tier_1=route_tier_1)
+        if semantic_provider is _AUTO_SEMANTIC_PROVIDER:
+            from taxonomy.semantic_gate import create_local_semantic_provider
+            self.semantic_provider = create_local_semantic_provider()
+        else:
+            self.semantic_provider = semantic_provider
+        gate_semantic_provider = (
+            self.semantic_provider
+            if (
+                self.semantic_provider is not None
+                and not hasattr(self.semantic_provider, "score_texts")
+                and hasattr(self.semantic_provider, "compute_similarity")
+            )
+            else None
+        )
+        self.gate = CompoundGate(route_tier_1=route_tier_1, semantic_provider=gate_semantic_provider)
         self.enable_triad = enable_triad
         self.skill_dag = SkillDAG(self.indexer)
         self.exclusive_categories = set(exclusive_categories) if exclusive_categories is not None else set(DEFAULT_EXCLUSIVE_CATEGORIES)
@@ -660,6 +665,141 @@ class SkillResolver:
             return True
         return False
 
+    def _build_gate_bypass_result(
+        self,
+        gate_res: GateResult,
+        start_time: float,
+        catalog_hash: Optional[str] = None,
+        phase: Optional[str] = None,
+        direct_prefer: Optional[Set[str]] = None,
+        enable_triad: bool = True,
+        allow_sentry_override: bool = False,
+        shadow_mode: bool = False,
+    ) -> ResolutionResult:
+        """Construct a clean zero-skill abstention result when the gate vetoes routing."""
+        total_elapsed = (time.perf_counter() - start_time) * 1000
+        resolved_catalog_hash = catalog_hash if catalog_hash is not None else self.get_catalog_hash()
+        config_hash = self.compute_config_hash(
+            phase=phase,
+            direct_prefer=direct_prefer,
+            enable_triad=enable_triad,
+            allow_sentry_override=allow_sentry_override,
+        )
+        return ResolutionResult(
+            gate=gate_res,
+            selected_skills=[],
+            category_scores={},
+            total_latency_ms=total_elapsed,
+            taste_profile_source=None,
+            skill_scores={},
+            confidence="none",
+            confidence_score=0.0,
+            margin=0.0,
+            relative_margin=0.0,
+            dispatch_mode="abstain",
+            abstained=True,
+            abstention_reason=f"gate_bypassed ({gate_res.reason})",
+            catalog_hash=resolved_catalog_hash,
+            config_hash=config_hash,
+            shadow_mode=shadow_mode,
+            shadow_skills=[],
+            primary_skill=None,
+        )
+
+    def _run_skill_semantic_rescue(
+        self,
+        effective_prompt: str,
+        all_skills: List[SkillMetadata],
+        catalog_hash: str,
+        phase_categories: Optional[Set[str]],
+        active_fp: Optional[Any],
+        suppress_ui_categories: bool,
+        has_agy_meta_signal: bool,
+        prompt_words: Set[str],
+        lower_prompt: str,
+        slash_tokens: Set[str],
+        direct_prefer: Set[str],
+        effective_allow_sentry_override: bool,
+        effective_threshold: float,
+        direct_min_score: float,
+    ) -> List[Tuple[str, float, float]]:
+        """Run optional lazy skill-level semantic similarity rescue over eligible skills."""
+        if self.semantic_provider is None or not hasattr(self.semantic_provider, "score_texts"):
+            return []
+
+        sem_texts: Dict[str, str] = {}
+        for skill in all_skills:
+            if skill.status == "deprecated" or self._is_skill_trust_blocked(skill):
+                continue
+            if phase_categories and skill.category not in phase_categories:
+                continue
+            is_sentry = is_protected_sentry(skill, allow_override=effective_allow_sentry_override) or (
+                not effective_allow_sentry_override and skill.category in ("decision.review", "verification.qa")
+            )
+            if (
+                self.taste_profile
+                and not self.taste_profile.is_empty()
+                and skill.name in self.taste_profile.avoid_skills
+                and skill.name not in direct_prefer
+                and not is_sentry
+            ):
+                continue
+            compiled = self._get_compiled(skill)
+            direct_name_match = _is_direct_name_match(compiled, prompt_words, lower_prompt)
+            if self._is_candidate_blocked(
+                skill,
+                compiled,
+                active_fp,
+                suppress_ui_categories,
+                has_agy_meta_signal,
+                prompt_words,
+                lower_prompt,
+                slash_tokens,
+                direct_name_match,
+                direct_prefer,
+            ):
+                continue
+            trig = getattr(skill, "trigger_text", "")[:200]
+            tag_str = " ".join(skill.tags[:10])
+            sem_texts[skill.name] = f"{skill.name.replace('-', ' ')}: {skill.description} {tag_str} {trig}".strip()
+
+        if not sem_texts:
+            return []
+
+        try:
+            sim_scores = self.semantic_provider.score_texts(
+                effective_prompt,
+                sem_texts,
+                catalog_hash=catalog_hash,
+            )
+        except Exception:
+            return []
+
+        if not isinstance(sim_scores, dict) or not sim_scores:
+            return []
+
+        ranked = sorted(
+            (
+                (name, float(sim))
+                for name, sim in sim_scores.items()
+                if name in sem_texts and float(sim) >= SEMANTIC_RESCUE_MIN_SIMILARITY
+            ),
+            key=lambda kv: (-kv[1], kv[0]),
+        )[:5]
+        if not ranked:
+            return []
+
+        # Map cosine similarity [SEMANTIC_RESCUE_MIN_SIMILARITY..1.0] into shortlist-only score range
+        cap_low = effective_threshold + 0.2
+        cap_high = max(cap_low + 0.1, min(effective_threshold + 4.0, direct_min_score - 0.25))
+        denom = max(1e-6, 1.0 - SEMANTIC_RESCUE_MIN_SIMILARITY)
+        rescued: List[Tuple[str, float, float]] = []
+        for name, sim in ranked:
+            ratio = max(0.0, min(1.0, (sim - SEMANTIC_RESCUE_MIN_SIMILARITY) / denom))
+            syn_score = round(cap_low + ratio * (cap_high - cap_low), 2)
+            rescued.append((name, syn_score, sim))
+        return rescued
+
     def _is_repo_local_taste_blocked(self, skill: SkillMetadata, direct_prefer: Set[str], refresh: bool = False) -> bool:
         """Prevent cloned repo .taxonomy/taste.json from boosting unapproved repo-local skills."""
         if skill.name in direct_prefer:
@@ -740,6 +880,14 @@ class SkillResolver:
     ) -> str:
         """Return a deterministic 16-hex digest of active resolver configuration."""
         taste_h = self.taste_profile.compute_hash() if self.taste_profile else "empty_taste_0000"
+        if self.semantic_provider is None:
+            sem_sig = "none"
+        else:
+            sem_backend = getattr(self.semantic_provider, "backend", None)
+            sem_model = getattr(self.semantic_provider, "model", None)
+            sem_sig = (
+                f"{type(self.semantic_provider).__name__}:{sem_backend or ''}:{sem_model or ''}"
+            )
         cfg_dict = {
             "taste_hash": taste_h,
             "max_skills": self.max_skills,
@@ -753,6 +901,7 @@ class SkillResolver:
             "protected_sentries": sorted(list(get_protected_sentries())),
             "phase": normalize_phase_name(phase) or "",
             "direct_prefer": sorted(list(direct_prefer or [])),
+            "semantic_provider": sem_sig,
         }
         raw = json.dumps(cfg_dict, sort_keys=True)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -797,47 +946,40 @@ class SkillResolver:
         )
         effective_prompt = f"{prompt} {context_enrichment}".strip() if context_enrichment else prompt
 
-        # Step 1: Gate evaluation
+        # Step 1: Gate evaluation (delay telemetry until any soft BM25F/semantic rescue completes)
         t_before_gate = time.perf_counter()
-        gate_res = self.gate.evaluate(effective_prompt, record_telemetry=record_telemetry)
+        gate_res = self.gate.evaluate(effective_prompt, record_telemetry=False)
         gate_io_overhead = max(0.0, (time.perf_counter() - t_before_gate) - (gate_res.latency_ms / 1000.0))
         start_time += gate_io_overhead
 
-        # If gate says don't route and not forced, return empty list immediately
-        if not gate_res.should_route and not force_route:
-            total_elapsed = (time.perf_counter() - start_time) * 1000
-            catalog_hash = self.get_catalog_hash()
-            config_hash = self.compute_config_hash(
+        soft_rescue_candidate = (
+            not gate_res.should_route
+            and not force_route
+            and gate_res.reason == "default_unmatched"
+        )
+
+        # Explicit casual, metaphor, explanation, and micro-fix vetoes return immediately (0 BM25 work)
+        if not gate_res.should_route and not force_route and not soft_rescue_candidate:
+            if record_telemetry:
+                from taxonomy.telemetry import telemetry
+                telemetry.record_gate(gate_res.tier, gate_res.should_route, gate_res.latency_ms, gate_res.reason)
+            return self._build_gate_bypass_result(
+                gate_res=gate_res,
+                start_time=start_time,
                 phase=phase,
                 direct_prefer=direct_prefer,
                 enable_triad=effective_enable_triad,
                 allow_sentry_override=effective_allow_sentry_override,
-            )
-            return ResolutionResult(
-                gate=gate_res,
-                selected_skills=[],
-                category_scores={},
-                total_latency_ms=total_elapsed,
-                taste_profile_source=None,
-                skill_scores={},
-                confidence="none",
-                confidence_score=0.0,
-                margin=0.0,
-                relative_margin=0.0,
-                dispatch_mode="abstain",
-                abstained=True,
-                abstention_reason=f"gate_bypassed ({gate_res.reason})",
-                catalog_hash=catalog_hash,
-                config_hash=config_hash,
                 shadow_mode=shadow_mode,
-                shadow_skills=[],
-                primary_skill=None,
             )
 
         # Step 2: Code-aware tokenization preserving technical identifiers, frameworks, and context
         lower_prompt = effective_prompt.lower()
         slash_tokens = {m.group(1).lower() for m in _SLASH_TOKEN_RE.finditer(lower_prompt)}
         prompt_words, prompt_stems = tokenize_code_aware(effective_prompt)
+        expanded_words, expanded_stems = expand_dev_query(
+            lower_prompt, prompt_words, prompt_stems, stemmer=normalize_stem
+        )
 
         # Domain Negative Selection: if prompt has pure backend/systems signals and zero UI/frontend signals,
         # or if active repo fingerprint is strictly pure-backend without explicit UI technology terms,
@@ -876,6 +1018,7 @@ class SkillResolver:
 
         scores: Dict[str, float] = {}
         lexical_base_scores: Dict[str, float] = {}
+        lexical_hits_by_skill: Dict[str, int] = {}
         skill_score_details: Dict[str, SkillScore] = {}
         category_scores: Dict[str, float] = defaultdict(float)
         taste_applied = False
@@ -892,7 +1035,11 @@ class SkillResolver:
         # Ensure BM25 inverted index is synchronized with catalog
         self.bm25_index.build(all_skills, catalog_hash=catalog_hash)
         bm25_scores, bm25_hits = self.bm25_index.score_query(
-            prompt_words, prompt_stems, lower_prompt
+            prompt_words,
+            prompt_stems,
+            lower_prompt,
+            expanded_words=expanded_words,
+            expanded_stems=expanded_stems,
         )
 
         # Track whether any candidate in UI or backend domains matched lexically before synthetic taste fallbacks
@@ -979,7 +1126,8 @@ class SkillResolver:
 
             has_taste_entry = skill.name in taste_named_skills
             has_eff_entry = skill.name in efficacy_named_skills
-            has_real_lexical_hit = relevance_hits > 0 and score > 0.0
+            lexical_hits = relevance_hits
+            has_real_lexical_hit = lexical_hits > 0 and score > 0.0
             block_repo_local_taste = self._is_repo_local_taste_blocked(skill, direct_prefer)
 
             # Direct CLI preference or domain-aligned positive taste preference (only if domain matched lexically
@@ -1002,6 +1150,7 @@ class SkillResolver:
                 base_score = score + (skill.priority / 100.0)
                 if has_real_lexical_hit:
                     lexical_base_scores[skill.name] = round(base_score, 2)
+                    lexical_hits_by_skill[skill.name] = lexical_hits
 
                 if not has_taste_entry and not has_eff_entry:
                     final_score = max(0.0, round(base_score, 2))
@@ -1081,9 +1230,116 @@ class SkillResolver:
                     elif not active_taste_source:
                         active_taste_source = self.taste_profile.source if self.taste_profile else "user"
 
+        # Scale minimum confidence threshold across both small (N < 8) and large (N > 27) catalogs
+        catalog_n = max(1, len(all_skills))
+        effective_threshold = compute_abstention_threshold(catalog_n, min_confidence_threshold)
+        high_threshold = round(max(effective_threshold + 1.5, min(4.5, 2.0 + math.log(catalog_n))), 2)
+        is_large_catalog = catalog_n > LARGE_CATALOG_MIN_DOCS
+        direct_min_score = max(high_threshold, HIGH_CONFIDENCE_MIN_SCORE_LARGE) if is_large_catalog else high_threshold
+        min_rel_margin = HIGH_CONFIDENCE_REL_MARGIN_LARGE if is_large_catalog else HIGH_CONFIDENCE_REL_MARGIN_SMALL
+        min_abs_margin = HIGH_CONFIDENCE_ABS_MARGIN_LARGE if is_large_catalog else HIGH_CONFIDENCE_ABS_MARGIN_SMALL
+
+        bm25_rescued = False
+        semantic_rescued = False
+        if soft_rescue_candidate:
+            rescue_pool = [
+                (n, lexical_base_scores[n], lexical_hits_by_skill.get(n, 0))
+                for n in scores
+                if n in lexical_base_scores and lexical_hits_by_skill.get(n, 0) >= SOFT_RESCUE_MIN_HITS
+            ]
+            rescue_floor = (
+                SOFT_RESCUE_MIN_SCORE_LARGE
+                if is_large_catalog
+                else max(effective_threshold + 4.5, SOFT_RESCUE_MIN_SCORE_SMALL)
+            )
+            best_rescue = max(rescue_pool, key=lambda item: (item[1], item[2], item[0])) if rescue_pool else None
+            if best_rescue is not None and best_rescue[1] >= rescue_floor:
+                bm25_rescued = True
+                eligible_rescue_names = {n for n, _sc, _hits in rescue_pool}
+                scores = {n: s for n, s in scores.items() if n in eligible_rescue_names}
+                lexical_base_scores = {n: s for n, s in lexical_base_scores.items() if n in eligible_rescue_names}
+                skill_score_details = {n: d for n, d in skill_score_details.items() if n in eligible_rescue_names}
+                category_scores = defaultdict(float)
+                for n, s in scores.items():
+                    sk_obj = self.indexer.get_skill(n)
+                    if sk_obj is not None:
+                        category_scores[sk_obj.category] += round(s * 0.5, 2)
+                gate_res = GateResult(
+                    should_route=True,
+                    tier=2,
+                    reason=(
+                        f"bm25_soft_rescue (tier 2, top={best_rescue[0]}, "
+                        f"score={best_rescue[1]:.2f}, hits={best_rescue[2]})"
+                    ),
+                    latency_ms=gate_res.latency_ms,
+                )
+            else:
+                sem_rescued = self._run_skill_semantic_rescue(
+                    effective_prompt=effective_prompt,
+                    all_skills=all_skills,
+                    catalog_hash=catalog_hash,
+                    phase_categories=phase_categories,
+                    active_fp=active_fp,
+                    suppress_ui_categories=suppress_ui_categories,
+                    has_agy_meta_signal=has_agy_meta_signal,
+                    prompt_words=prompt_words,
+                    lower_prompt=lower_prompt,
+                    slash_tokens=slash_tokens,
+                    direct_prefer=direct_prefer,
+                    effective_allow_sentry_override=effective_allow_sentry_override,
+                    effective_threshold=effective_threshold,
+                    direct_min_score=direct_min_score,
+                )
+                if sem_rescued:
+                    semantic_rescued = True
+                    taste_applied = False
+                    active_taste_source = None
+                    scores = {}
+                    lexical_base_scores = {}
+                    skill_score_details = {}
+                    category_scores = defaultdict(float)
+                    for name, syn_score, _sim in sem_rescued:
+                        sk_obj = self.indexer.get_skill(name)
+                        if sk_obj is None:
+                            continue
+                        scores[name] = syn_score
+                        lexical_base_scores[name] = syn_score
+                        skill_score_details[name] = SkillScore(
+                            skill_name=name,
+                            base_score=syn_score,
+                            taste_bias=0.0,
+                            efficacy_bias=0.0,
+                            final_score=syn_score,
+                        )
+                        category_scores[sk_obj.category] += round(syn_score * 0.5, 2)
+                    top_sem_name, _, top_sem_sim = sem_rescued[0]
+                    gate_res = GateResult(
+                        should_route=True,
+                        tier=2,
+                        reason=f"semantic_provider_rescue (tier 2, top={top_sem_name}, sim={top_sem_sim:.2f})",
+                        latency_ms=gate_res.latency_ms,
+                    )
+                else:
+                    if record_telemetry:
+                        from taxonomy.telemetry import telemetry
+                        telemetry.record_gate(gate_res.tier, gate_res.should_route, gate_res.latency_ms, gate_res.reason)
+                    return self._build_gate_bypass_result(
+                        gate_res=gate_res,
+                        start_time=start_time,
+                        catalog_hash=catalog_hash,
+                        phase=phase,
+                        direct_prefer=direct_prefer,
+                        enable_triad=effective_enable_triad,
+                        allow_sentry_override=effective_allow_sentry_override,
+                        shadow_mode=shadow_mode,
+                    )
+
+        if record_telemetry:
+            from taxonomy.telemetry import telemetry
+            telemetry.record_gate(gate_res.tier, gate_res.should_route, gate_res.latency_ms, gate_res.reason)
+
         if not scores:
             total_elapsed = (time.perf_counter() - start_time) * 1000
-            catalog_hash = self.get_catalog_hash()
             config_hash = self.compute_config_hash(
                 phase=phase,
                 direct_prefer=direct_prefer,
@@ -1129,22 +1385,21 @@ class SkillResolver:
         has_explicit_override = has_direct_prefer or has_explicit_slash
         effective_signal = top_score if has_explicit_override else top_lexical_base
 
-        # Scale minimum confidence threshold across both small (N < 8) and large (N > 27) catalogs
-        catalog_n = max(1, len(all_skills))
-        effective_threshold = compute_abstention_threshold(catalog_n, min_confidence_threshold)
-        high_threshold = round(max(effective_threshold + 1.5, min(4.5, 2.0 + math.log(catalog_n))), 2)
-        is_large_catalog = catalog_n > LARGE_CATALOG_MIN_DOCS
-        direct_min_score = max(high_threshold, HIGH_CONFIDENCE_MIN_SCORE_LARGE) if is_large_catalog else high_threshold
-        min_rel_margin = HIGH_CONFIDENCE_REL_MARGIN_LARGE if is_large_catalog else HIGH_CONFIDENCE_REL_MARGIN_SMALL
-        min_abs_margin = HIGH_CONFIDENCE_ABS_MARGIN_LARGE if is_large_catalog else HIGH_CONFIDENCE_ABS_MARGIN_SMALL
+        req_direct_score = max(direct_min_score, HIGH_CONFIDENCE_MIN_SCORE_LARGE) if bm25_rescued else direct_min_score
+        req_rel_margin = max(min_rel_margin, HIGH_CONFIDENCE_REL_MARGIN_LARGE) if bm25_rescued else min_rel_margin
+        req_abs_margin = max(min_abs_margin, HIGH_CONFIDENCE_ABS_MARGIN_LARGE) if bm25_rescued else min_abs_margin
 
         if has_explicit_override:
             confidence = "high"
             confidence_score = 1.0
             dispatch_mode = "direct"
-        elif effective_signal >= direct_min_score and (
+        elif semantic_rescued:
+            confidence = "medium"
+            confidence_score = round(0.50 + min(0.24, relative_margin * 0.8), 2)
+            dispatch_mode = "shortlist"
+        elif effective_signal >= req_direct_score and (
             len(sorted_scores_desc) == 1
-            or (relative_margin >= min_rel_margin and margin >= min_abs_margin)
+            or (relative_margin >= req_rel_margin and margin >= req_abs_margin)
         ):
             confidence = "high"
             confidence_score = round(min(1.0, 0.80 + (relative_margin * 0.20)), 2)

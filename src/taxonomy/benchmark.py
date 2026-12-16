@@ -168,6 +168,7 @@ class BenchmarkRunner:
             enable_triad=self.enable_triad,
             approval_store=None,
             require_skill_approval=False,
+            semantic_provider=None,
         )
 
         # Precompute empirical token footprints for the catalog

@@ -16,6 +16,89 @@ from taxonomy.security import (
 )
 
 FRONTMATTER_REGEX = re.compile(r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)", re.DOTALL)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
+_TRIGGER_HEADING_RE = re.compile(
+    r"^#{1,3}\s+(?!.*\b(?:not|avoid|never|skip)\b)"
+    r"(?:when\s+to\s+(?:use|apply)|use\s+when|triggers?|voice\s+triggers?|when\s+this\s+applies)\b.*$",
+    re.IGNORECASE,
+)
+_NEGATIVE_HEADING_RE = re.compile(
+    r"^#{1,6}\s+.*\b(?:when\s+not\s+to|not\s+to\s+use|anti[\s-]?patterns?|avoid|never\s+use|does\s+not\s+do|not\s+for)\b",
+    re.IGNORECASE,
+)
+_ANY_HEADING_RE = re.compile(r"^#{1,6}\s+")
+_TRIGGER_LINE_RE = re.compile(
+    r"\b(?:use\s+(?:this\s+(?:skill\s+)?)?when|use\s+for|when\s+to\s+use|activate\s+when|voice\s+triggers?|triggers?\s+on)\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_TRIGGER_LINE_RE = re.compile(
+    r"\b(?:do\s+not|don't|never|avoid)\s+use\b",
+    re.IGNORECASE,
+)
+
+
+def extract_trigger_text(body: str, description: str = "", max_chars: int = 600) -> str:
+    """Extract high-signal usage/trigger prose from a SKILL.md markdown body.
+
+    Captures explicit positive trigger headings and explicit inline trigger cue lines
+    in the top 1,500 chars while skipping code blocks, HTML comments, negative sections,
+    and lines that merely duplicate the YAML frontmatter description.
+    """
+    if not body:
+        return ""
+
+    cleaned = _CODE_FENCE_RE.sub("", _HTML_COMMENT_RE.sub("", body))
+    desc_norm = " ".join(description.lower().split())
+    seen_norms = {desc_norm} if desc_norm else set()
+    chunks: list[str] = []
+    lines = cleaned.splitlines()
+
+    def _add_chunk(raw_text: str) -> None:
+        norm = " ".join(raw_text.lower().split())
+        if not norm or norm in seen_norms:
+            return
+        if desc_norm and norm == desc_norm:
+            return
+        seen_norms.add(norm)
+        chunks.append(raw_text.strip())
+
+    # 1. Explicit positive When-to-Use / Triggers sections
+    i = 0
+    while i < len(lines):
+        if _TRIGGER_HEADING_RE.match(lines[i].strip()):
+            i += 1
+            sec: list[str] = []
+            while i < len(lines) and not _ANY_HEADING_RE.match(lines[i].strip()):
+                ln = lines[i].strip()
+                if ln:
+                    sec.append(ln)
+                i += 1
+            if sec:
+                _add_chunk(" ".join(sec))
+        else:
+            i += 1
+
+    # 2. Inline explicit trigger cue lines ("Use when / Use for / Voice triggers") in top 1,500 chars
+    joined_norm = " ".join(" ".join(chunks).lower().split())
+    in_negative_section = False
+    for line in cleaned[:1500].splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if _ANY_HEADING_RE.match(s):
+            in_negative_section = bool(_NEGATIVE_HEADING_RE.match(s))
+            continue
+        if in_negative_section or _NEGATIVE_TRIGGER_LINE_RE.search(s):
+            continue
+        if _TRIGGER_LINE_RE.search(s):
+            norm_s = " ".join(s.lower().split())
+            if norm_s not in seen_norms and norm_s not in joined_norm:
+                _add_chunk(s)
+                joined_norm = f"{joined_norm} {norm_s}".strip()
+
+    joined = " ".join(chunks).strip()
+    return joined[:max_chars]
 
 # Ordinal trust hierarchy enforced by filesystem location; skills may self-downgrade, never self-escalate.
 TRUST_LEVEL_RANK = {
@@ -174,6 +257,9 @@ def parse_skill_markdown(
             requires = []
         requires = [str(r).lower().strip() for r in requires if str(r).strip()]
 
+        body = text[match.end():]
+        trigger_text = extract_trigger_text(body, description)
+
         return SkillMetadata(
             name=name,
             description=description,
@@ -191,6 +277,7 @@ def parse_skill_markdown(
             provenance=provenance,
             supported_agents=supported_agents,
             permissions=permissions,
+            trigger_text=trigger_text,
         )
     except SecurityValidationError:
         # Block escaping symlinks or traversal paths

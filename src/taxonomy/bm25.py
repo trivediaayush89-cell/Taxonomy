@@ -28,7 +28,7 @@ STOP_WORDS = frozenset({
     "than", "that", "the", "their", "theirs", "them", "themselves", "then", "there",
     "these", "they", "this", "those", "through", "to", "too", "under", "until", "up",
     "very", "was", "we", "were", "what", "when", "where", "which", "while", "who",
-    "whom", "why", "with", "won't", "would", "you", "your", "yours", "yourself",
+    "whom", "why", "will", "with", "won't", "would", "you", "your", "yours", "yourself",
     "use", "when", "skip", "before", "after", "any", "every", "across",
     "run", "running", "make", "get", "set", "put", "new", "start", "starting", "proposed",
     "build", "building", "create", "creating", "work", "working", "want", "wants",
@@ -56,12 +56,15 @@ class BM25Params:
     w_name: float = 3.5
     w_tags: float = 3.0
     w_desc: float = 1.0
+    w_triggers: float = 0.6
     b_name: float = 0.0
     b_tags: float = 0.25
     b_desc: float = 0.75
+    b_triggers: float = 0.5
     idf_smoothing: float = 0.5
     exact_name_boost: float = 8.0
     compound_tag_boost: float = 3.0
+    expansion_weight: float = 0.75
 
 
 @dataclass
@@ -82,6 +85,8 @@ class BM25Document:
     len_name: int
     len_tags: int
     len_desc: int
+    tf_triggers: Dict[str, int] = field(default_factory=dict)
+    len_triggers: int = 1
 
 
 class BM25Index:
@@ -95,9 +100,10 @@ class BM25Index:
         self.avg_len_name: float = 1.0
         self.avg_len_tags: float = 1.0
         self.avg_len_desc: float = 1.0
+        self.avg_len_triggers: float = 1.0
         self.total_docs: int = 0
-        # Inverted index: term -> list of (skill_name, tf_name, tf_tags, tf_desc)
-        self.inverted_index: Dict[str, List[Tuple[str, int, int, int]]] = defaultdict(list)
+        # Inverted index: term -> list of (skill_name, tf_name, tf_tags, tf_desc, tf_triggers)
+        self.inverted_index: Dict[str, List[Tuple[str, int, int, int, int]]] = defaultdict(list)
         # Precomputed BM25F term score postings: term -> list of (skill_name, precomputed_term_score)
         self.score_postings: Dict[str, List[Tuple[str, float]]] = defaultdict(list)
         # Fast lookup indices for exact names, name parts, and compound tags
@@ -119,7 +125,10 @@ class BM25Index:
 
         active_skills = [s for s in skills if s.status != "deprecated"]
         fingerprint: object = catalog_hash or tuple(
-            sorted((s.name, s.mtime, s.priority, len(s.description), tuple(s.tags)) for s in active_skills)
+            sorted(
+                (s.name, s.mtime, s.priority, len(s.description), len(getattr(s, "trigger_text", "")), tuple(s.tags))
+                for s in active_skills
+            )
         )
 
         if not force and self._catalog_fingerprint == fingerprint and self.total_docs > 0:
@@ -132,13 +141,34 @@ class BM25Index:
             tokenize_code_aware,
         )
 
+        def _extract_prose_tf(raw_text: str) -> Dict[str, int]:
+            tf: Dict[str, int] = defaultdict(int)
+            if not raw_text:
+                return tf
+            cleaned = NEGATIVE_CLAUSE_REGEX.sub(" ", raw_text)
+            _, code_stems = tokenize_code_aware(cleaned)
+            words = WORD_REGEX.findall(cleaned.lower())
+            stems = [
+                normalize_stem(w)
+                for w in words
+                if len(w) >= 3 and w not in STOP_WORDS
+            ]
+            seen_stems = set(stems)
+            for cs in code_stems:
+                if len(cs) >= 3 and cs not in STOP_WORDS and cs not in seen_stems:
+                    stems.append(cs)
+            for st in stems:
+                tf[st] += 1
+            return tf
+
         docs: Dict[str, BM25Document] = {}
         doc_freq: Dict[str, int] = defaultdict(int)
-        inverted: Dict[str, List[Tuple[str, int, int, int]]] = defaultdict(list)
+        inverted: Dict[str, List[Tuple[str, int, int, int, int]]] = defaultdict(list)
 
         sum_len_name = 0
         sum_len_tags = 0
         sum_len_desc = 0
+        sum_len_triggers = 0
 
         for skill in active_skills:
             # 1. Name tokens (skip generic role nouns on multi-word names when distinctive parts exist)
@@ -186,31 +216,19 @@ class BM25Index:
                     if len(tag_stem) >= 3 and tag_stem not in STOP_WORDS:
                         tf_tags[tag_stem] += 1
 
-            # 3. Description tokens (with code-aware identifier & framework splitting)
-            cleaned_desc = NEGATIVE_CLAUSE_REGEX.sub(" ", skill.description)
-            _, desc_code_stems = tokenize_code_aware(cleaned_desc)
-            desc_words = WORD_REGEX.findall(cleaned_desc.lower())
-            desc_stems = [
-                normalize_stem(w)
-                for w in desc_words
-                if len(w) >= 3 and w not in STOP_WORDS
-            ]
-            existing_desc_stems = set(desc_stems)
-            for cs in desc_code_stems:
-                if len(cs) >= 3 and cs not in STOP_WORDS and cs not in existing_desc_stems:
-                    desc_stems.append(cs)
-
-            tf_desc: Dict[str, int] = defaultdict(int)
-            for w in desc_stems:
-                tf_desc[w] += 1
+            # 3. Description & Trigger tokens (with code-aware identifier & framework splitting)
+            tf_desc = _extract_prose_tf(skill.description)
+            tf_triggers = _extract_prose_tf(getattr(skill, "trigger_text", ""))
 
             len_name = max(1, sum(tf_name.values()))
             len_tags = max(1, sum(tf_tags.values()))
             len_desc = max(1, sum(tf_desc.values()))
+            len_triggers = max(1, sum(tf_triggers.values()))
 
             sum_len_name += len_name
             sum_len_tags += len_tags
             sum_len_desc += len_desc
+            sum_len_triggers += len_triggers
 
             doc = BM25Document(
                 name=skill.name,
@@ -227,11 +245,18 @@ class BM25Index:
                 len_name=len_name,
                 len_tags=len_tags,
                 len_desc=len_desc,
+                tf_triggers=dict(tf_triggers),
+                len_triggers=len_triggers,
             )
             docs[skill.name] = doc
 
             # Register document frequencies and postings
-            unique_terms = set(tf_name.keys()) | set(tf_tags.keys()) | set(tf_desc.keys())
+            unique_terms = (
+                set(tf_name.keys())
+                | set(tf_tags.keys())
+                | set(tf_desc.keys())
+                | set(tf_triggers.keys())
+            )
             for t in unique_terms:
                 doc_freq[t] += 1
                 inverted[t].append((
@@ -239,6 +264,7 @@ class BM25Index:
                     tf_name.get(t, 0),
                     tf_tags.get(t, 0),
                     tf_desc.get(t, 0),
+                    tf_triggers.get(t, 0),
                 ))
 
         n_docs = len(docs)
@@ -249,6 +275,7 @@ class BM25Index:
         self.avg_len_name = max(1.0, sum_len_name / max(1, n_docs))
         self.avg_len_tags = max(1.0, sum_len_tags / max(1, n_docs))
         self.avg_len_desc = max(1.0, sum_len_desc / max(1, n_docs))
+        self.avg_len_triggers = max(1.0, sum_len_triggers / max(1, n_docs))
 
         # Precompute smoothed IDF for all terms in catalog
         idf: Dict[str, float] = {}
@@ -268,15 +295,17 @@ class BM25Index:
         for t, postings in inverted.items():
             term_idf = idf[t]
             post_list: List[Tuple[str, float]] = []
-            for skill_name, fn, ft, fd in postings:
+            for skill_name, fn, ft, fd, f_trig in postings:
                 doc = docs[skill_name]
                 norm_name = 1.0 - p.b_name + (p.b_name * (doc.len_name / self.avg_len_name))
                 norm_tags = 1.0 - p.b_tags + (p.b_tags * (doc.len_tags / self.avg_len_tags))
                 norm_desc = 1.0 - p.b_desc + (p.b_desc * (doc.len_desc / self.avg_len_desc))
+                norm_trig = 1.0 - p.b_triggers + (p.b_triggers * (doc.len_triggers / self.avg_len_triggers))
                 tf_tilde = (
                     (p.w_name * (fn / max(0.1, norm_name)))
                     + (p.w_tags * (ft / max(0.1, norm_tags)))
                     + (p.w_desc * (fd / max(0.1, norm_desc)))
+                    + (p.w_triggers * (f_trig / max(0.1, norm_trig)))
                 )
                 if tf_tilde > 0.0:
                     term_score = term_idf * ((tf_tilde * (k1 + 1.0)) / (tf_tilde + k1))
@@ -318,11 +347,74 @@ class BM25Index:
         val = math.log(1.0 + (n_docs + 0.5) / 0.5)
         return round(val + self.params.idf_smoothing, 4)
 
+    def _filter_selective_postings(
+        self,
+        postings_list: List[List[Tuple[str, float]]],
+    ) -> List[List[Tuple[str, float]]]:
+        """Filter >=80%-df boilerplate terms on 100+ catalogs when selective terms exist."""
+        if self.total_docs >= 100 and len(postings_list) > 1:
+            cutoff = int(self.total_docs * 0.8)
+            selective = [post for post in postings_list if len(post) < cutoff]
+            if selective:
+                return selective
+        return postings_list
+
+    def _accumulate_term_postings(
+        self,
+        stems: Set[str],
+        scores: Dict[str, float],
+        hits: Dict[str, int],
+        weight: float = 1.0,
+    ) -> None:
+        if not stems or weight <= 0.0:
+            return
+        postings_list = self._filter_selective_postings([
+            postings for term in stems
+            if (postings := self.score_postings.get(term))
+        ])
+        for postings in postings_list:
+            for skill_name, term_score in postings:
+                scores[skill_name] += term_score * weight
+                hits[skill_name] += 1
+
+    def _apply_compound_tag_boosts(
+        self,
+        lookup_stems: Set[str],
+        match_words: Set[str],
+        match_stems: Set[str],
+        lower_prompt: str,
+        use_lower_prompt: bool,
+        boost: float,
+        credited: Set[Tuple[str, str]],
+        scores: Dict[str, float],
+        hits: Dict[str, int],
+    ) -> None:
+        if not lookup_stems or boost <= 0.0:
+            return
+        for stem in lookup_stems:
+            comp_list = self.compound_tag_postings.get(stem)
+            if not comp_list:
+                continue
+            for skill_name, tag_lower, tag_spaced, part_stems in comp_list:
+                key = (skill_name, tag_lower)
+                if key in credited:
+                    continue
+                if (
+                    tag_lower in match_words
+                    or (use_lower_prompt and tag_spaced in lower_prompt)
+                    or all(ps in match_stems for ps in part_stems)
+                ):
+                    scores[skill_name] += boost
+                    hits[skill_name] += 1
+                    credited.add(key)
+
     def score_query(
         self,
         prompt_words: Set[str],
         prompt_stems: Set[str],
         lower_prompt: str,
+        expanded_words: Optional[Set[str]] = None,
+        expanded_stems: Optional[Set[str]] = None,
     ) -> Tuple[Dict[str, float], Dict[str, int]]:
         """Compute field-weighted BM25F scores for all matching candidate skills.
 
@@ -336,27 +428,14 @@ class BM25Index:
             return {}, {}
 
         p = self.params
-        k1 = p.k1
 
-        # 1. Inverted index BM25 term scoring (using precomputed BM25F postings)
-        # On large catalogs (N >= 100), if query contains selective terms (df < 80% of corpus),
-        # skip non-discriminative boilerplate terms that appear in >= 80% of all documents.
-        term_postings = [
-            postings for term in prompt_stems
-            if (postings := self.score_postings.get(term))
-        ]
-        if self.total_docs >= 100 and len(term_postings) > 1:
-            cutoff = int(self.total_docs * 0.8)
-            selective = [post for post in term_postings if len(post) < cutoff]
-            if selective:
-                term_postings = selective
+        # 1. Inverted index BM25 term scoring + fractional expanded concepts
+        self._accumulate_term_postings(prompt_stems, scores, hits, weight=1.0)
+        extra_stems = (expanded_stems - prompt_stems) if expanded_stems else set()
+        if extra_stems and p.expansion_weight > 0.0:
+            self._accumulate_term_postings(extra_stems, scores, hits, weight=p.expansion_weight)
 
-        for postings in term_postings:
-            for skill_name, term_score in postings:
-                scores[skill_name] += term_score
-                hits[skill_name] += 1
-
-        # 2. Exact name & compound tag boosts (O(|Q|) inverted lookup instead of O(N_docs))
+        # 2. Exact name & compound tag boosts (O(|Q|) inverted lookup; exact_name_boost uses raw words only)
         exact_matched_skills: Set[str] = set()
         for w in prompt_words:
             exact_skill = self.exact_name_map.get(w)
@@ -372,17 +451,32 @@ class BM25Index:
             scores[skill_name] += p.exact_name_boost
             hits[skill_name] += 2
 
-        for stem in prompt_stems:
-            comp_list = self.compound_tag_postings.get(stem)
-            if comp_list:
-                for skill_name, tag_lower, tag_spaced, part_stems in comp_list:
-                    if (
-                        tag_lower in prompt_words
-                        or tag_spaced in lower_prompt
-                        or all(ps in prompt_stems for ps in part_stems)
-                    ):
-                        scores[skill_name] += p.compound_tag_boost
-                        hits[skill_name] += 1
+        credited_compound_tags: Set[Tuple[str, str]] = set()
+        self._apply_compound_tag_boosts(
+            prompt_stems,
+            prompt_words,
+            prompt_stems,
+            lower_prompt,
+            True,
+            p.compound_tag_boost,
+            credited_compound_tags,
+            scores,
+            hits,
+        )
+
+        extra_words = (expanded_words - prompt_words) if expanded_words else set()
+        if (extra_words or extra_stems) and p.expansion_weight > 0.0:
+            self._apply_compound_tag_boosts(
+                extra_stems,
+                prompt_words | extra_words,
+                prompt_stems | extra_stems,
+                lower_prompt,
+                False,
+                p.compound_tag_boost * p.expansion_weight,
+                credited_compound_tags,
+                scores,
+                hits,
+            )
 
         return dict(scores), dict(hits)
 

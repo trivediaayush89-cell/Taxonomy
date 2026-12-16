@@ -23,6 +23,7 @@ class SkillMetadata:
     provenance: Optional[str] = None
     supported_agents: List[str] = field(default_factory=list)
     permissions: List[str] = field(default_factory=list)
+    trigger_text: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -42,6 +43,7 @@ class SkillMetadata:
             "provenance": self.provenance,
             "supported_agents": self.supported_agents,
             "permissions": self.permissions,
+            "trigger_text": self.trigger_text,
         }
 
     def to_pointer(self) -> dict:

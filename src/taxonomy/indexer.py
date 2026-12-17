@@ -23,6 +23,44 @@ DEFAULT_SKILLS_CONFIG_PATH = Path("~/.gemini/config/skills.json").expanduser()
 DEFAULT_PLUGINS_DIR = Path("~/.gemini/config/plugins").expanduser()
 DEFAULT_CONFIG_JSON_PATH = Path("~/.gemini/config/config.json").expanduser()
 DEFAULT_POOL_DIR = Path("~/.gemini/taxonomy/pool").expanduser()
+_INDEX_SNAPSHOT_VERSION = 2
+
+
+def get_taxonomy_home() -> Path:
+    """Resolve Taxonomy home directory, respecting TAXONOMY_HOME env override."""
+    override = os.getenv("TAXONOMY_HOME")
+    if override and override.strip():
+        return Path(override.strip()).expanduser()
+    return Path("~/.gemini/taxonomy").expanduser()
+
+
+def resolve_default_skill_roots(
+    skills_config_path: Optional[Path | str] = None,
+    plugins_dir: Optional[Path | str] = None,
+    config_json_path: Optional[Path | str] = None,
+    pool_dir: Optional[Path | str] = None,
+) -> Tuple[List[Path], Set[str]]:
+    """Resolve effective default skill roots + exclusions including config, plugins, and pool."""
+    cfg_roots, cfg_excludes = load_skills_config(skills_config_path)
+    plugin_pairs = load_plugin_skill_roots(plugins_dir, config_json_path)
+    pool_pairs = load_pool_skill_roots(pool_dir)
+    candidate_roots = [
+        DEFAULT_SKILL_ROOTS[0],
+        *cfg_roots,
+        *DEFAULT_SKILL_ROOTS[1:-1],
+        *(p for _, p in plugin_pairs),
+        *(p for _, p in pool_pairs),
+        DEFAULT_SKILL_ROOTS[-1],
+    ]
+    resolved_roots: List[Path] = []
+    seen: Set[Path] = set()
+    for p in candidate_roots:
+        if p.exists():
+            resolved = p.resolve()
+            if resolved not in seen:
+                resolved_roots.append(resolved)
+                seen.add(resolved)
+    return resolved_roots, cfg_excludes
 
 _JSONC_STRING_OR_COMMENT_RE = re.compile(
     r'("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*.*?\*/',
@@ -237,8 +275,110 @@ class SkillIndexer:
         self._skills_by_category: Dict[str, List[SkillMetadata]] = defaultdict(list)
         self._tag_to_skills: Dict[str, Set[str]] = defaultdict(set)
         self._cached_mtimes: Dict[str, float] = {}
+        self._cached_stat_sigs: Dict[str, Tuple[int, int]] = {}
         self._path_to_skill_name: Dict[str, str] = {}
         self._catalog_hash: Optional[str] = None
+        self._snapshot_loaded: bool = False
+        self._snapshot_path: Optional[Path] = self._compute_snapshot_cache_path()
+
+    def _compute_snapshot_cache_path(self) -> Optional[Path]:
+        """Return persistent compiled index snapshot path if disk caching is active."""
+        if os.getenv("TAXONOMY_DISABLE_INDEX_CACHE", "").strip().lower() in {"1", "true", "yes"}:
+            return None
+        if os.getenv("PYTEST_CURRENT_TEST") and not os.getenv("TAXONOMY_HOME"):
+            return None
+        if not self.skills_roots:
+            return None
+        key_payload = json.dumps({
+            "v": _INDEX_SNAPSHOT_VERSION,
+            "roots": [str(r) for r in self.skills_roots],
+            "excluded": sorted(self.excluded_skills),
+        }, sort_keys=True)
+        digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:16]
+        return get_taxonomy_home() / "cache" / f"index_snapshot_{digest}.json"
+
+    def _load_disk_snapshot(self) -> bool:
+        """Warm in-memory skill caches from persistent JSON snapshot before stat validation."""
+        if self._snapshot_path is None or not self._snapshot_path.is_file():
+            return False
+        try:
+            payload = json.loads(self._snapshot_path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict) or payload.get("version") != _INDEX_SNAPSHOT_VERSION:
+                return False
+            entries = payload.get("entries", [])
+            if not isinstance(entries, list) or not entries:
+                return False
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                path_str = item.get("path_str")
+                skill_dict = item.get("skill")
+                mtime = item.get("mtime")
+                mtime_ns = item.get("mtime_ns")
+                size = item.get("size")
+                if not isinstance(path_str, str) or not isinstance(skill_dict, dict):
+                    continue
+                raw_path = skill_dict.get("path")
+                meta = SkillMetadata(
+                    name=str(skill_dict["name"]),
+                    description=str(skill_dict["description"]),
+                    category=str(skill_dict["category"]),
+                    tags=list(skill_dict.get("tags", [])),
+                    status=str(skill_dict.get("status", "active")),
+                    priority=int(skill_dict.get("priority", 50)),
+                    conflicts_with=list(skill_dict.get("conflicts_with", [])),
+                    requires=list(skill_dict.get("requires", [])),
+                    path=Path(raw_path) if raw_path else None,
+                    mtime=float(skill_dict.get("mtime", 0.0)),
+                    version=str(skill_dict.get("version", "1.0.0")),
+                    content_hash=str(skill_dict.get("content_hash", "")),
+                    trust_level=str(skill_dict.get("trust_level", "user")),
+                    provenance=skill_dict.get("provenance"),
+                    supported_agents=list(skill_dict.get("supported_agents", [])),
+                    permissions=list(skill_dict.get("permissions", [])),
+                    trigger_text=str(skill_dict.get("trigger_text", "")),
+                )
+                if meta.name in self.excluded_skills:
+                    continue
+                self._cached_mtimes[path_str] = float(mtime or meta.mtime)
+                if isinstance(mtime_ns, int) and isinstance(size, int):
+                    self._cached_stat_sigs[path_str] = (mtime_ns, size)
+                self._path_to_skill_name[path_str] = meta.name
+                self._skills_by_name[meta.name] = meta
+            self._snapshot_loaded = bool(self._skills_by_name)
+            return self._snapshot_loaded
+        except Exception:
+            self._skills_by_name.clear()
+            self._cached_mtimes.clear()
+            self._cached_stat_sigs.clear()
+            self._path_to_skill_name.clear()
+            return False
+
+    def _save_disk_snapshot(self) -> None:
+        """Persist parsed SkillMetadata snapshot atomically for sub-10ms cold startup."""
+        if self._snapshot_path is None or not self._skills_by_name:
+            return
+        try:
+            self._snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+            entries = []
+            for path_str, skill_name in sorted(self._path_to_skill_name.items()):
+                meta = self._skills_by_name.get(skill_name)
+                if meta is None:
+                    continue
+                sig = self._cached_stat_sigs.get(path_str)
+                entries.append({
+                    "path_str": path_str,
+                    "mtime": self._cached_mtimes.get(path_str, meta.mtime),
+                    "mtime_ns": sig[0] if sig else None,
+                    "size": sig[1] if sig else None,
+                    "skill": meta.to_dict(),
+                })
+            payload = {"version": _INDEX_SNAPSHOT_VERSION, "entries": entries}
+            tmp_path = self._snapshot_path.with_suffix(".tmp")
+            tmp_path.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp_path, self._snapshot_path)
+        except Exception:
+            pass
 
     def _register_parsed_skill(
         self,
@@ -270,11 +410,15 @@ class SkillIndexer:
 
     def scan(self, force: bool = False) -> Dict[str, SkillMetadata]:
         """Scan skills roots and refresh the index where files have changed."""
+        if not force and not self._cached_mtimes and not self._snapshot_loaded:
+            self._load_disk_snapshot()
+
         seen_skill_names: Set[str] = set()
         seen_paths: Set[str] = set()
         changed = False
-        # Tuple of (root, skill_md, current_mtime)
-        files_to_parse: List[Tuple[Path, Path, float]] = []
+        # Tuple of (root, skill_md, current_mtime, current_sig)
+        files_to_parse: List[Tuple[Path, Path, float, Tuple[int, int]]] = []
+        parsed_sigs: Dict[str, Tuple[int, int]] = {}
 
         for root in self.skills_roots:
             if not root.is_dir():
@@ -293,19 +437,32 @@ class SkillIndexer:
                     if not stat.S_ISREG(st.st_mode):
                         continue
                     current_mtime = st.st_mtime
+                    current_sig = (st.st_mtime_ns, st.st_size)
                 except OSError:
                     continue
 
                 seen_paths.add(skill_path_str)
                 last_mtime = self._cached_mtimes.get(skill_path_str)
+                last_sig = self._cached_stat_sigs.get(skill_path_str)
                 cached_name = self._path_to_skill_name.get(skill_path_str)
 
-                if force or last_mtime is None or current_mtime > last_mtime or cached_name is None:
-                    files_to_parse.append((root, Path(skill_path_str), current_mtime))
+                sig_changed = last_sig is not None and last_sig != current_sig
+                if (
+                    force
+                    or last_mtime is None
+                    or current_mtime != last_mtime
+                    or sig_changed
+                    or cached_name is None
+                ):
+                    files_to_parse.append((root, Path(skill_path_str), current_mtime, current_sig))
+                    parsed_sigs[skill_path_str] = current_sig
                 elif cached_name in seen_skill_names and root in self._root_to_plugin:
-                    files_to_parse.append((root, Path(skill_path_str), current_mtime))
+                    files_to_parse.append((root, Path(skill_path_str), current_mtime, current_sig))
+                    parsed_sigs[skill_path_str] = current_sig
                 else:
                     # Unchanged file: respect root precedence
+                    if last_sig is None:
+                        self._cached_stat_sigs[skill_path_str] = current_sig
                     if cached_name not in seen_skill_names and cached_name in self._skills_by_name:
                         seen_skill_names.add(cached_name)
 
@@ -314,17 +471,20 @@ class SkillIndexer:
             if len(files_to_parse) > 8:
                 from concurrent.futures import ThreadPoolExecutor
                 with ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 4)) as executor:
-                    futures = [executor.submit(parse_skill_markdown, p, root) for root, p, _ in files_to_parse]
-                    for (root, p, mtime), f in zip(files_to_parse, futures):
+                    futures = [executor.submit(parse_skill_markdown, p, root) for root, p, _, _ in files_to_parse]
+                    for (root, p, mtime, sig), f in zip(files_to_parse, futures):
+                        self._cached_stat_sigs[str(p)] = sig
                         self._register_parsed_skill(root, p, mtime, f.result(), seen_skill_names)
             else:
-                for root, p, mtime in files_to_parse:
+                for root, p, mtime, sig in files_to_parse:
+                    self._cached_stat_sigs[str(p)] = sig
                     self._register_parsed_skill(root, p, mtime, parse_skill_markdown(p, root), seen_skill_names)
 
         # Clean up deleted file path caches
         stale_paths = [p for p in self._cached_mtimes if p not in seen_paths]
         for p in stale_paths:
             self._cached_mtimes.pop(p, None)
+            self._cached_stat_sigs.pop(p, None)
             self._path_to_skill_name.pop(p, None)
 
         # Evict deleted skills
@@ -336,6 +496,8 @@ class SkillIndexer:
 
         if changed or not self._skills_by_category:
             self._rebuild_indices()
+        if (changed or stale_paths) and self._skills_by_name:
+            self._save_disk_snapshot()
 
         return self._skills_by_name
 

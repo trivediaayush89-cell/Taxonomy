@@ -2,14 +2,15 @@
 
 A high-performance, deterministic skill taxonomy indexer, gated lifecycle dispatcher, and complementary pod assembler for AI agent workspaces (such as Claude Code, Cursor, MCP, OpenAI, and Google Antigravity).
 
-Designed to manage **100+ to 5,000+ skills** without context window bloat, LLM routing token taxes, or single-point-of-failure routing. Uses a single lightweight runtime dependency (`pyyaml>=6.0`) with zero external vector DB, embedding, or LLM API calls by default (plus an optional lazy local embedding fallback via `TAXONOMY_SEMANTIC_BACKEND` for `fastembed`, `sentence-transformers`, or loopback Ollama).
+Designed to manage **100+ to 5,000+ skills** without context window bloat, LLM routing token taxes, or single-point-of-failure routing. Uses a single lightweight runtime dependency (`pyyaml>=6.0`) with zero external vector DB or cloud LLM API calls by default (plus optional local CPU ONNX semantic embeddings & cross-encoder reranking via `LocalSemanticBrain`, failing open cleanly to pure BM25F when absent).
 
 ---
 
 ## Key Highlights
 
-- **Sub-Millisecond Gate ($< 0.05\text{ ms}$) + Soft BM25F Rescue**: Evaluates prompts in pure Python regex and word boundaries to veto casual chat, greetings, metaphors, explanations, and single-line typo fixes in $< 0.05\text{ ms}$. Unmatched prompts that clear all vetoes pass through a catalog-driven Soft BM25F Rescue Gate (supporting `SKILL.md` positive trigger sections and zero-bloat developer concept expansion) so new skill packs route without hand-written gate regexes, while an optional lazy `SkillSemanticProvider` (`TAXONOMY_SEMANTIC_BACKEND`, disabled by default) stays strictly opt-in.
-- **Zero LLM Routing Tokens**: Deterministic routing consumes 0 LLM tokens (\$0.00). Including selected Level-3 bodies plus up to 3 Level-2 runner-up recovery cards, live benchmarks show **72.49% token savings vs. Progressive Discovery** across the 163-prompt dataset (**63.75%** on routed-only prompts) and **93.24% vs. Naive full-catalog injection**.
+- **Pragmatic Speech-Act Gate (< 0.05 ms) + Soft BM25F Rescue**: Separates genuine imperative engineering briefs from casual greetings, meta/status questions, paraphrased conceptual explanations, native IDE slash commands (`/btw`, `/plan`, `/goal`, `/schedule`, `/teamwork`, `/boost`, `/learn`), prompt negations (`"don't write tests yet"`), and single-line typo fixes before touching any index. Unmatched prompts that clear all vetoes pass through a catalog-driven Soft BM25F + Hybrid Semantic Rescue Gate with `exact_name_boost` protection for common single-word English skill names.
+- **Hybrid BM25F + Local CPU ONNX Semantic Brain (Zero Cloud Cost)**: Combines 2-letter-token-aware BM25F retrieval (`ui`, `ux`, `db`, `ci`, `qa`, `go`, `ai`, `ts`, `pr`), phrase-isolated voice triggers, and engineering-safe lemmatization with optional persistent local ONNX bi-encoder retrieval (`BAAI/bge-small-en-v1.5` SQLite vector cache + Distilled Skill Semantic Profiles) fused via Reciprocal Rank Fusion and Stage-2 quantized ONNX cross-encoder reranking (`ms-marco-MiniLM-L-6-v2`).
+- **Zero LLM Routing Tokens**: Deterministic routing consumes 0 LLM tokens (\$0.00). Including selected Level-3 bodies plus up to 3 Level-2 runner-up recovery cards, live benchmarks show **72.62% token savings vs. Progressive Discovery** across the 163-prompt dataset (**63.90%** on routed-only prompts) and **93.28% vs. Naive full-catalog injection**.
 - **Zero Drift (Single Source of Truth)**: Auto-indexes category, tags, requirements, and conflict metadata directly from `SKILL.md` YAML frontmatter. No hand-maintained JSON registries to fall out of sync.
 - **$O(1)$ In-Memory Cache with Composite Manifest Invalidation**: Fast disk scans check file modification times before reading, with composite manifest tokens detecting edits inside monorepo packages.
 - **Genuine BM25F Scoring & Code-Aware Tokenization**: Field-weighted Robertson-Spärck Jones IDF, length normalization, term frequency saturation, generic role noun suppression, technical stem protection (`postgres`, `kubernetes`, `solidity`), optional workspace context enrichment (`--files`, `--error`, `git_diff`), and catalog-scaled abstention thresholds.
@@ -104,7 +105,7 @@ taxonomy hook "Profile memory usage and trace leaks" --agent mcp
 taxonomy hook "Review my diff before shipping" --agent antigravity-hook
 ```
 
-Antigravity hooks also index on-demand pools (`~/.gemini/taxonomy/pool/`), check `~/.gemini/antigravity/taste.json`, apply repo-aware filtering (`has_ios`, `has_github_workflows`, pure-backend UI isolation), and emit either direct instructions (`<= 10 KB`) or a compact `<taxonomy-shortlist>` (`<= 1.4 KB`) on close ties.
+Antigravity hooks also index on-demand pools (`~/.gemini/taxonomy/pool/`), check `~/.gemini/antigravity/taste.json`, support multi-turn conversation memory + closed-loop `PostToolUse`/`Stop` preference & efficacy attribution, apply repo-aware filtering (`has_ios`, `has_github_workflows`, `has_gbrain`, `has_contracts`, `has_frontend`, plus no-workspace platform guards), and run either fail-open via CLI or sub-25 ms casual / ~35–45 ms semantic-routed via the warm loopback daemon (`taxonomy daemon start`), emitting direct instructions (`<= 10 KB`) or a compact `<taxonomy-shortlist>` (`<= 1.4 KB`) on close ties.
 
 ### 6. Automated Accuracy & Token Savings Benchmark
 
@@ -206,11 +207,11 @@ User Prompt
     │
     ▼
 ┌────────────────────────────────────────────────────────┐
-│ CompoundGate (< 0.05ms)                                │
-│ - Casual exact & prefix filters                        │
+│ Pragmatic Triage + CompoundGate (< 0.05ms)             │
+│ - Speech-act & prompt negation veto (zero disk I/O)    │
+│ - Casual exact/prefix & native IDE slash filters       │
 │ - Metaphor & pun suppression                           │
 │ - Code-aware 2-letter tokens (ui, db, ci, qa, go, ts)  │
-│ - Domain keyword & action verb scoring                 │
 └───────────────────────────┬────────────────────────────┘
                             │
               ┌─────────────┴─────────────┐
@@ -223,15 +224,13 @@ User Prompt
                                           │
                                           ▼
 ┌───────────────────────────────────────────────────────────────────────────┐
-│ SkillResolver Core (< 1.0ms @ N=27, < 5.0ms @ N=1,000)                    │
-│ - Robertson-Spärck Jones BM25F Field-Weighted Scoring                     │
-│ - Single-Authority Category Mutex (Visual Authority Lockout)              │
-│ - Monorepo Fingerprint & Full-Stack Polyglot Soft Suppression             │
+│ SkillResolver Core + Optional Warm Local Semantic Brain                   │
+│ - Stage 1: BM25F + Persistent ONNX BGE-Small Dense RRF Fusion             │
+│ - Stage 2: Quantized ONNX MiniLM Cross-Encoder Reranking (Ambiguous Ties) │
+│ - Single-Authority Visual Mutex & Sibling-Cluster Shortlist Diversity     │
+│ - Monorepo Fingerprint (iOS/CI/GBrain/Web3/Frontend) & Soft Suppression   │
 │ - DAG Kahn's Algorithm Topological Sorting & Cycle Detection              │
-│ - Hierarchical Taste Profiles (Workspace > User) + Quality Sentries       │
-│ - Bayesian Sigmoid Empirical Efficacy Bias (+/- 1.5)                      │
-│ - Dynamic 5% Sizing Formula + Candidate Score Dropoff Pruning             │
-│ - Complementary Pod Pairing (Lead + Engineering + Verification QA)        │
+│ - Hierarchical Taste Profiles, Bayesian Efficacy & Online Preferences     │
 └─────────────────────────────────────┬─────────────────────────────────────┘
                                       │
                                       ▼
@@ -251,36 +250,36 @@ Evaluated hermetically across **163 author-constructed labeled prompts** (**113*
 
 | Metric | Measured Result | Benchmark Target | Status |
 | :--- | :--- | :--- | :--- |
-| **Strict Top-1 Accuracy** | **69.03%** | Strict Pre-DAG Lead | **Measured Baseline (113 routed)** |
-| **Strict Precision@K** | **52.06%** | Strict Pod Precision | **Measured Baseline (K <= 3)** |
-| **Strict Recall@K** | **86.73%** | Strict Coverage | **Measured Baseline (K <= 3)** |
-| **Strict MRR (In-Pod)** | **0.7714** | Strict Rank | **Measured Baseline** |
-| **Over-Dispatch Rate** | **39.82%** (45 / 113) | Extraneous Secondary | **Measured Baseline (Down from 48.67%)** |
+| **Strict Top-1 Accuracy** | **70.80%** | Strict Pre-DAG Lead | **Measured Baseline (113 routed)** |
+| **Strict Precision@K** | **52.80%** | Strict Pod Precision | **Measured Baseline (K <= 3)** |
+| **Strict Recall@K** | **87.61%** | Strict Coverage | **Measured Baseline (K <= 3)** |
+| **Strict MRR (In-Pod)** | **0.7847** | Strict Rank | **Measured Baseline** |
+| **Over-Dispatch Rate** | **38.94%** (44 / 113) | Extraneous Secondary | **Measured Baseline (Down from 48.67%)** |
 | **Gate Classification Accuracy** | **100.00%** (163 / 163) | $\ge 95.0\%$ | **PASS** |
 | **False Bypass Rate** | **0.00%** (0 / 113) | $\le 5.0\%$ | **PASS** |
 | **False Trigger Rate** | **0.00%** (0 / 50) | $\le 5.0\%$ | **PASS** |
-| **Precision@K (Lenient)** | **81.71%** | $\ge 70.0\%$ | **PASS (Includes Acceptable Fallbacks)** |
+| **Precision@K (Lenient)** | **81.56%** | $\ge 70.0\%$ | **PASS (Includes Acceptable Fallbacks)** |
 | **Recall@K (Lenient)** | **100.00%** | $\ge 85.0\%$ | **PASS (Includes Acceptable Fallbacks)** |
-| **Mean Reciprocal Rank (Lenient MRR)** | **0.9543** | $\ge 0.85$ | **PASS** |
-| **Net Token Savings vs. Progressive (All Prompts)** | **72.49%** | $\ge 65.0\%$ | **PASS (144,664 vs. 525,790 tokens)** |
-| **Net Token Savings vs. Progressive (Routed Only)** | **63.75%** | Informational | **Includes 112,585 body + 32,079 Level-2 tokens** |
-| **Net Token Savings vs. Naive All-Skills** | **93.24%** | $\ge 85.0\%$ | **PASS (144,664 vs. 2,139,375 tokens)** |
+| **Mean Reciprocal Rank (Lenient MRR)** | **0.9631** | $\ge 0.85$ | **PASS** |
+| **Net Token Savings vs. Progressive (All Prompts)** | **72.62%** | $\ge 65.0\%$ | **PASS (143,712 vs. 524,862 tokens)** |
+| **Net Token Savings vs. Progressive (Routed Only)** | **63.90%** | Informational | **Includes 111,657 body + 32,055 Level-2 tokens** |
+| **Net Token Savings vs. Naive All-Skills** | **93.28%** | $\ge 85.0\%$ | **PASS (143,712 vs. 2,139,375 tokens)** |
 
-- *Progressive Discovery Baseline Reference*: Summary headers across the 27-skill catalog average **93.9 tokens per card**, achieving **75.42%** savings vs. Naive full-catalog injection on its own.
-- *Near-Duplicate Stress Suite* ([near_duplicate_dataset.json](benchmarks/near_duplicate_dataset.json) across 12 overlapping skills in 6 sibling pairs): **94.44% Strict Top-1 Accuracy**, **100.00% Strict Precision@K**, **94.44% Strict Recall@K**, **0.00% Over-Dispatch Rate**, **0.00% False Trigger Rate**, **5.56% False Bypass Rate** (`95.83%` Gate Accuracy).
+- *Progressive Discovery Baseline Reference*: Summary headers across the 27-skill catalog average **93.9 tokens per card**, achieving **75.47%** savings vs. Naive full-catalog injection on its own.
+- *Near-Duplicate Stress Suite* ([near_duplicate_dataset.json](benchmarks/near_duplicate_dataset.json) across 12 overlapping skills in 6 sibling pairs): **100.00% Strict Top-1 Accuracy**, **100.00% Strict Precision@K**, **100.00% Strict Recall@K**, **0.00% Over-Dispatch Rate**, **0.00% False Trigger Rate**, **0.00% False Bypass Rate** (`100.00%` Gate Accuracy).
 - *Abstention & Threshold Defaults*: Default `min_confidence_threshold = 3.00` at $N=8..27$, scaling logarithmically to `3.72` at $N=100$, `4.99` at $N=1,000$, and `5.87` at $N=5,000$ via `compute_abstention_threshold()`.
 
-### Latency Reality (In-Process vs. Hook vs. Cold Subprocess)
+### Latency Reality (In-Process vs. Warm Daemon vs. Cold Subprocess)
 
-- **Local In-Process (`SkillResolver.resolve`)**: **`0.127 ms` p50 / `0.290 ms` p95** on the 163-prompt benchmark ($N=27$); synthetic scale fuzzing (`tests/test_scale_benchmark.py`) stays sub-15 ms on common workloads and **~15–20 ms worst-case** on common-term dense queries at $N=5,000$.
-- **Disk-Persisting Hook (`dispatch_prompt`)**: ~`29 ms` when flushing cross-process locked usage/telemetry state to disk.
+- **Local In-Process (`SkillResolver.resolve`)**: **`0.31 ms` p50 / `0.46 ms` p95** on the 163-prompt benchmark ($N=27$); synthetic scale fuzzing (`tests/test_scale_benchmark.py`) stays fast with Stage-1 agreement fast-path even at large catalog sizes.
+- **Warm Loopback Daemon (`taxonomy daemon start`)**: ~`12–24 ms` casual p50 (`curl.exe`, `0.012 ms` in-process) and ~`33–40 ms` semantic-routed p50 (with preloaded 188-skill catalog, SQLite vector cache, ONNX bi-encoder + MiniLM cross-encoder reranker, and async state/telemetry persistence).
 - **Cold CLI Subprocess (`python -m taxonomy.cli hook`)**: ~`350 ms` end-to-end due to Python interpreter startup and YAML import overhead.
 
 ---
 
 ## Registered CLI Subcommands
 
-The CLI registers **18 subcommands** (17 core commands plus the `workbench` alias for `ui`) under `taxonomy`:
+The CLI registers **19 subcommands** (18 core commands plus the `workbench` alias for `ui`) under `taxonomy`:
 
 | Subcommand | Description |
 | :--- | :--- |
@@ -301,13 +300,14 @@ The CLI registers **18 subcommands** (17 core commands plus the `workbench` alia
 | `unused` | Audit unpicked, stale, or zero-hit skills |
 | `ui` | Launch the local web workbench dark-mode dashboard |
 | `workbench` | Official alias for `ui`: launch the local web workbench dashboard |
+| `daemon` | Manage the persistent warm loopback daemon (`start`, `stop`, `status`, `serve`) for low-latency hook dispatch |
 | `benchmark` | Run strict and lenient accuracy, MRR, and Level-2-inclusive token savings benchmark |
 
 ---
 
 ## Test Suite
 
-Run the full evaluation suite across all **268** checks (**265** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, hardening, soft-rescue, and scale tests plus **3** live 2-tier stack evals):
+Run the full evaluation suite across all **286** checks (**277** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, pragmatics, semantic-brain, hardening, soft-rescue, and scale tests plus **9** live stack, 105-prompt unseen stress-eval, and warm-daemon checks):
 
 ```bash
 pytest -v

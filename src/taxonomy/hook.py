@@ -1,10 +1,11 @@
 """In-process integration hook for development-director and Antigravity orchestrators."""
 
 import logging
+import os
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from taxonomy.indexer import DEFAULT_SKILL_ROOTS, SkillIndexer
+from taxonomy.indexer import DEFAULT_SKILL_ROOTS, SkillIndexer, resolve_default_skill_roots
 from taxonomy.models import GateResult, ResolutionResult
 from taxonomy.resolver import SkillResolver
 
@@ -16,8 +17,13 @@ _GLOBAL_ROOTS_KEY: Optional[Tuple[str, ...]] = None
 
 
 def _normalize_roots_key(skills_roots: Optional[List[Path | str]]) -> Tuple[str, ...]:
-    roots = skills_roots if skills_roots is not None else DEFAULT_SKILL_ROOTS
-    return tuple(str(Path(r).expanduser().resolve(strict=False)) for r in roots)
+    if skills_roots is not None:
+        return tuple(str(Path(r).expanduser().resolve(strict=False)) for r in skills_roots)
+    roots, excluded = resolve_default_skill_roots()
+    root_strs = [str(r.resolve(strict=False)) for r in roots]
+    if excluded:
+        root_strs.append("__excluded__:" + ",".join(sorted(excluded)))
+    return tuple(root_strs)
 
 
 def init_dispatcher(
@@ -47,6 +53,7 @@ def dispatch_prompt(
     touched_files: Optional[List[str]] = None,
     error_text: Optional[str] = None,
     git_diff: Optional[str] = None,
+    record_usage: bool = True,
 ) -> ResolutionResult:
     """Fail-open in-process library call to route user prompt to matching skills.
 
@@ -118,8 +125,13 @@ def dispatch_prompt(
             git_diff=git_diff,
         )
 
-        # Persistent usage tracking for dispatched skills
-        if not shadow_mode and res.selected_skills:
+        # Persistent usage tracking when enabled (Antigravity hook passes record_usage=False for shortlists)
+        if (
+            record_usage
+            and not shadow_mode
+            and res.selected_skills
+            and os.getenv("TAXONOMY_DISABLE_USAGE_TRACKING", "").strip().lower() not in {"1", "true", "yes"}
+        ):
             try:
                 from taxonomy.tracker import UsageTracker
                 tracker = UsageTracker()

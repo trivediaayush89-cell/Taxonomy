@@ -530,7 +530,7 @@ class EfficacyTracker:
                 if not self.storage_path.is_file():
                     return
                 st = self.storage_path.stat()
-                if st.st_mtime > self._last_loaded_mtime:
+                if st.st_mtime != self._last_loaded_mtime:
                     self._load()
             except Exception:
                 pass

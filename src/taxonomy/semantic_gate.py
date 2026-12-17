@@ -20,7 +20,7 @@ FALLBACK_2LETTER_TOKENS: FrozenSet[str] = frozenset({
     "ui", "ux", "db", "ci", "cd", "qa", "go", "ai", "js", "ts", "ip", "os", "io", "pr",
 })
 
-# Raw category intent profiles (lexical domain clustering)
+# Raw category intent profiles (lexical domain clustering; pruned of common non-technical English words)
 CATEGORY_INTENT_PROFILES: Dict[str, FrozenSet[str]] = {
     "security.blockchain": frozenset({
         "siphon", "drain", "liquidity", "slippage", "exploit", "rugpull",
@@ -29,9 +29,9 @@ CATEGORY_INTENT_PROFILES: Dict[str, FrozenSet[str]] = {
         "bytecode", "assembly", "selfdestruct", "delegatecall", "overflow",
     }),
     "ui.frontend": frozenset({
-        "clunky", "jarring", "transition", "stutter", "misaligned", "viewport",
-        "flicker", "overflow", "padding", "margin", "unresponsive", "squished",
-        "overlap", "wrap", "truncat", "scrollable", "sticky", "typography",
+        "clunky", "jarring", "stutter", "misaligned", "viewport",
+        "flicker", "unresponsive", "squished",
+        "truncat", "scrollable", "typography",
         "contrast", "kerning", "palette", "elevation", "backdrop",
     }),
     "frontend.engineering": frozenset({
@@ -41,7 +41,7 @@ CATEGORY_INTENT_PROFILES: Dict[str, FrozenSet[str]] = {
     }),
     "backend.api": frozenset({
         "endpoint", "controller", "payload", "serializ", "deserializ", "middleware",
-        "cors", "webhook", "grpc", "protobuf", "rest", "graphql", "rpc",
+        "cors", "webhook", "grpc", "protobuf", "graphql", "rpc",
         "ratelimit", "idempotency", "circuitbreaker", "backpressure", "ingress",
     }),
     "db.primary": frozenset({
@@ -50,23 +50,23 @@ CATEGORY_INTENT_PROFILES: Dict[str, FrozenSet[str]] = {
         "pooling", "lockup", "cascade", "foreignkey", "unindexed",
     }),
     "ops.performance": frozenset({
-        "bottleneck", "choke", "stall", "sluggish", "slowdown", "spike",
+        "bottleneck", "choke", "sluggish", "slowdown",
         "saturation", "exhaustion", "thrashing", "deadlock", "starvation",
-        "timeout", "hung", "unresponsive", "overload", "profiling", "flamegraph",
+        "timeout", "unresponsive", "overload", "profiling", "flamegraph",
     }),
     "devops.ci": frozenset({
-        "containerize", "dockerfile", "pipeline", "artifact", "runner", "workflow",
+        "containerize", "dockerfile", "pipeline", "artifact", "runner",
         "manifest", "helm", "k8s", "kubernetes", "rollout", "canary", "ingress",
     }),
     "decision.review": frozenset({
-        "dispute", "disagree", "weigh", "tradeoff", "verdict", "consensus",
-        "adjudicate", "debate", "objection", "deliberat", "scrutiny", "critique",
-        "unbiased", "dissent", "assessment",
+        "tradeoff", "verdict", "consensus",
+        "adjudicate", "deliberat", "scrutiny", "critique",
+        "unbiased", "dissent",
     }),
     "verification.qa": frozenset({
-        "regress", "flake", "flaky", "untested", "broken", "failing",
+        "regress", "flaky", "untested",
         "assert", "mock", "stub", "fixture", "coverage", "unverified",
-        "snapshot", "fuzz", "fuzzer", "mutation", "smoke",
+        "snapshot", "fuzz", "fuzzer", "mutation",
     }),
 }
 
@@ -319,7 +319,7 @@ class IntentClusterFallbackGate:
 
     def __init__(
         self,
-        min_intent_hits: int = 1,
+        min_intent_hits: int = 2,
         semantic_provider: Optional[SemanticProvider] = None,
         provider_similarity_threshold: float = 0.65,
     ):

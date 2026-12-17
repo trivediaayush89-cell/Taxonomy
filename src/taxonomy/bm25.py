@@ -10,8 +10,10 @@ Provides mathematically grounded lexical relevance scoring across skill catalogs
 from collections import defaultdict
 from dataclasses import dataclass, field
 import math
+import re
 from typing import Dict, FrozenSet, Iterable, List, Optional, Set, Tuple
 
+from taxonomy.gate import TECH_2LETTER_TOKENS
 from taxonomy.models import SkillMetadata
 
 # Stop words consistent with resolver
@@ -141,6 +143,24 @@ class BM25Index:
             tokenize_code_aware,
         )
 
+        def _is_valid_token(tok: str) -> bool:
+            return bool(tok) and (len(tok) >= 3 or tok in TECH_2LETTER_TOKENS) and tok not in STOP_WORDS
+
+        _voice_noise_words = STOP_WORDS | frozenset({
+            "my", "me", "i", "we", "you", "your", "this", "that", "it", "the",
+            "too", "many", "why", "how", "what", "which", "who", "should",
+            "stop", "make", "open", "show", "call", "tell", "validate",
+            "ask", "asking", "dont", "don't", "let", "lets", "ready", "please",
+            "is", "are", "was", "were", "green", "now", "here", "there",
+        })
+
+        def _is_phrase_only_voice_tag(parts: Tuple[str, ...], raw_parts: List[str]) -> bool:
+            if len(raw_parts) >= 4:
+                return True
+            if len(raw_parts) >= 2 and any(rp in _voice_noise_words for rp in raw_parts):
+                return True
+            return False
+
         def _extract_prose_tf(raw_text: str) -> Dict[str, int]:
             tf: Dict[str, int] = defaultdict(int)
             if not raw_text:
@@ -151,11 +171,11 @@ class BM25Index:
             stems = [
                 normalize_stem(w)
                 for w in words
-                if len(w) >= 3 and w not in STOP_WORDS
+                if _is_valid_token(w)
             ]
             seen_stems = set(stems)
             for cs in code_stems:
-                if len(cs) >= 3 and cs not in STOP_WORDS and cs not in seen_stems:
+                if _is_valid_token(cs) and cs not in seen_stems:
                     stems.append(cs)
             for st in stems:
                 tf[st] += 1
@@ -171,13 +191,16 @@ class BM25Index:
         sum_len_triggers = 0
 
         for skill in active_skills:
-            # 1. Name tokens (skip generic role nouns on multi-word names when distinctive parts exist)
+            # 1. Name tokens (preserve 2-letter tech tokens + short single-token skill names like pr/how/why)
             name_lower = skill.name.lower()
-            name_spaced = name_lower.replace("-", " ")
+            name_spaced = name_lower.replace("-", " ").replace("_", " ")
+            split_parts = [p for p in re.split(r"[-_]+", name_lower) if p]
             raw_parts = [
-                p for p in name_lower.split("-")
-                if len(p) >= 3 and p not in STOP_WORDS
+                p for p in split_parts
+                if _is_valid_token(p)
             ]
+            if not raw_parts and split_parts:
+                raw_parts = [p for p in split_parts if len(p) >= 2]
             distinctive_name_parts = {
                 p for p in raw_parts
                 if p not in GENERIC_NAME_PARTS and normalize_stem(p) not in GENERIC_NAME_PARTS
@@ -194,7 +217,7 @@ class BM25Index:
             for p in name_raw_parts:
                 tf_name[p] += 1
 
-            # 2. Tag tokens (single & compound)
+            # 2. Tag tokens (single & compound; phrase-only voice triggers don't pollute tf_tags unigrams)
             single_tags: List[Tuple[str, str]] = []
             compound_tags: List[Tuple[str, str, Tuple[str, ...]]] = []
             tf_tags: Dict[str, int] = defaultdict(int)
@@ -205,15 +228,17 @@ class BM25Index:
                     continue
                 if "-" in tag_lower or " " in tag_lower:
                     tag_spaced = tag_lower.replace("-", " ")
-                    parts = tuple(normalize_stem(p) for p in re_split_words(tag_lower) if p)
+                    raw_tag_parts = [rp.lower() for rp in re_split_words(tag_lower) if rp]
+                    parts = tuple(normalize_stem(p) for p in raw_tag_parts if p)
                     compound_tags.append((tag_lower, tag_spaced, parts))
-                    for part in parts:
-                        if len(part) >= 3 and part not in STOP_WORDS:
-                            tf_tags[part] += 1
+                    if not _is_phrase_only_voice_tag(parts, raw_tag_parts):
+                        for raw_p, part in zip(raw_tag_parts, parts):
+                            if _is_valid_token(raw_p) or _is_valid_token(part):
+                                tf_tags[part] += 1
                 else:
                     tag_stem = normalize_stem(tag_lower)
                     single_tags.append((tag_lower, tag_stem))
-                    if len(tag_stem) >= 3 and tag_stem not in STOP_WORDS:
+                    if _is_valid_token(tag_lower) or _is_valid_token(tag_stem):
                         tf_tags[tag_stem] += 1
 
             # 3. Description & Trigger tokens (with code-aware identifier & framework splitting)
@@ -323,9 +348,10 @@ class BM25Index:
 
         for skill_name, doc in docs.items():
             exact_name_map[doc.name_lower] = skill_name
-            first_word = doc.name_spaced.split(" ", 1)[0]
-            if first_word:
-                name_first_word_postings[first_word].append((skill_name, doc.name_spaced))
+            if " " in doc.name_spaced:
+                first_word = doc.name_spaced.split(" ", 1)[0]
+                if first_word:
+                    name_first_word_postings[first_word].append((skill_name, doc.name_spaced))
             for part in doc.name_parts:
                 name_part_postings[part].append(skill_name)
             for tag_lower, tag_spaced, part_stems in doc.compound_tags:
@@ -435,16 +461,29 @@ class BM25Index:
         if extra_stems and p.expansion_weight > 0.0:
             self._accumulate_term_postings(extra_stems, scores, hits, weight=p.expansion_weight)
 
-        # 2. Exact name & compound tag boosts (O(|Q|) inverted lookup; exact_name_boost uses raw words only)
+        # 2. Exact name & compound tag boosts (single-word names require explicit invocation syntax)
         exact_matched_skills: Set[str] = set()
         for w in prompt_words:
             exact_skill = self.exact_name_map.get(w)
             if exact_skill:
-                exact_matched_skills.add(exact_skill)
+                if "-" in exact_skill or "_" in exact_skill:
+                    exact_matched_skills.add(exact_skill)
+                else:
+                    escaped = re.escape(w)
+                    if re.search(
+                        rf"(?<![/\w-])/{escaped}(?![/\w-])"
+                        rf"|`{escaped}`"
+                        rf"|\b(?:use|run|invoke|call|load|activate|apply|trigger)\s+(?:the\s+)?{escaped}\b"
+                        rf"|\b{escaped}\s+skill\b",
+                        lower_prompt,
+                    ):
+                        exact_matched_skills.add(exact_skill)
             spaced_candidates = self.name_first_word_postings.get(w)
             if spaced_candidates:
                 for skill_name, name_spaced in spaced_candidates:
-                    if skill_name not in exact_matched_skills and name_spaced in lower_prompt:
+                    if skill_name not in exact_matched_skills and re.search(
+                        rf"\b{re.escape(name_spaced)}\b", lower_prompt
+                    ):
                         exact_matched_skills.add(skill_name)
 
         for skill_name in exact_matched_skills:

@@ -191,8 +191,9 @@ DEFAULT_META_CATEGORIES: FrozenSet[str] = frozenset({
 
 DEFAULT_META_SKILL_NAMES: FrozenSet[str] = frozenset({
     "agy-customizations", "antigravity-guide", "automation", "generative_ui",
-    "migrate-agent-settings", "migrate-workflows", "swarm", "permissioned-github",
-    "plugin", "run-workflow", "swarm_monitor", "swarm_narrator", "ui-plugin-navigation",
+    "mcp-app-development", "migrate-agent-settings", "migrate-workflows", "swarm",
+    "permissioned-github", "plugin", "run-workflow", "swarm_monitor",
+    "swarm_narrator", "swarm_pane", "ui-plugin-navigation",
 })
 
 _ACTIVE_META_CATEGORIES: Set[str] = set(DEFAULT_META_CATEGORIES)
@@ -259,11 +260,34 @@ DEFAULT_OPT_IN_CATEGORIES: FrozenSet[str] = frozenset({
 })
 
 DEFAULT_OPT_IN_SKILL_NAMES: FrozenSet[str] = frozenset({
+    "bro",
     "gstack-freeze",
     "gstack-unfreeze",
     "gstack-setup-browser-cookies",
     "gstack-skillify",
     "gstack-write-skill",
+    "gstack-setup-gbrain",
+    "gstack-sync-gbrain",
+    "gstack-pair-agent",
+    "gstack-captain",
+    "gstack-plan-tune",
+    "gstack-open-gstack-browser",
+    "gstack-upgrade",
+    "gstack-setup-deploy",
+    "gstack-codex",
+    "gstack-benchmark-models",
+    "gstack-learn",
+    "gstack-careful",
+    "gstack-guard",
+    "gstack-browse",
+    "gstack-digital-twin",
+    "setup-matt-pocock-skills",
+    "setup-pstack",
+    "ask-matt",
+    "create-verification-skill",
+    "create-formal-verification-skill",
+    "maintain-verification-skill",
+    "maintain-formal-verification-skill",
 })
 
 DEFAULT_OPT_IN_PREFIXES: Tuple[str, ...] = ("principle-",)

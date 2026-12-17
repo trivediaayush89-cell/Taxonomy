@@ -20,7 +20,12 @@ _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"```.*?```", re.DOTALL)
 _TRIGGER_HEADING_RE = re.compile(
     r"^#{1,3}\s+(?!.*\b(?:not|avoid|never|skip)\b)"
-    r"(?:when\s+to\s+(?:use|apply)|use\s+when|triggers?|voice\s+triggers?|when\s+this\s+applies)\b.*$",
+    r"(?:when\s+to\s+(?:use|apply)|use\s+when|triggers?|voice\s+triggers?|when\s+this\s+applies|"
+    r"scope|purpose|core\s+pattern|overview)\b.*$",
+    re.IGNORECASE,
+)
+_PREAMBLE_HEADING_RE = re.compile(
+    r"^#{1,6}\s+.*(?:shared\s+preamble|preamble\s*\(run\s+first\)|askuserquestion|completion\s+status)\b",
     re.IGNORECASE,
 )
 _NEGATIVE_HEADING_RE = re.compile(
@@ -29,7 +34,7 @@ _NEGATIVE_HEADING_RE = re.compile(
 )
 _ANY_HEADING_RE = re.compile(r"^#{1,6}\s+")
 _TRIGGER_LINE_RE = re.compile(
-    r"\b(?:use\s+(?:this\s+(?:skill\s+)?)?when|use\s+for|when\s+to\s+use|activate\s+when|voice\s+triggers?|triggers?\s+on)\b",
+    r"\b(?:use\s+(?:this\s+(?:skill\s+)?)?when|use\s+for|when\s+to\s+use|activate\s+when|voice\s+triggers?|triggers?\s+on|fits\s+\")\b",
     re.IGNORECASE,
 )
 _NEGATIVE_TRIGGER_LINE_RE = re.compile(
@@ -41,8 +46,7 @@ _NEGATIVE_TRIGGER_LINE_RE = re.compile(
 def extract_trigger_text(body: str, description: str = "", max_chars: int = 600) -> str:
     """Extract high-signal usage/trigger prose from a SKILL.md markdown body.
 
-    Captures explicit positive trigger headings and explicit inline trigger cue lines
-    in the top 1,500 chars while skipping code blocks, HTML comments, negative sections,
+    Skips preamble boilerplate, code blocks, HTML comments, negative sections,
     and lines that merely duplicate the YAML frontmatter description.
     """
     if not body:
@@ -63,33 +67,39 @@ def extract_trigger_text(body: str, description: str = "", max_chars: int = 600)
         seen_norms.add(norm)
         chunks.append(raw_text.strip())
 
-    # 1. Explicit positive When-to-Use / Triggers sections
+    # 1. Explicit positive When-to-Use / Triggers / Scope sections (skipping preambles)
     i = 0
     while i < len(lines):
-        if _TRIGGER_HEADING_RE.match(lines[i].strip()):
+        stripped = lines[i].strip()
+        if _PREAMBLE_HEADING_RE.match(stripped):
+            i += 1
+            while i < len(lines) and not _ANY_HEADING_RE.match(lines[i].strip()):
+                i += 1
+            continue
+        if _TRIGGER_HEADING_RE.match(stripped):
             i += 1
             sec: list[str] = []
             while i < len(lines) and not _ANY_HEADING_RE.match(lines[i].strip()):
                 ln = lines[i].strip()
-                if ln:
+                if ln and not ln.startswith("<!--"):
                     sec.append(ln)
                 i += 1
             if sec:
-                _add_chunk(" ".join(sec))
+                _add_chunk(" ".join(sec)[:400])
         else:
             i += 1
 
-    # 2. Inline explicit trigger cue lines ("Use when / Use for / Voice triggers") in top 1,500 chars
+    # 2. Inline explicit trigger cue lines ("Use when / Use for / Voice triggers") past preamble up to 4,500 chars
     joined_norm = " ".join(" ".join(chunks).lower().split())
-    in_negative_section = False
-    for line in cleaned[:1500].splitlines():
+    in_ignored_section = False
+    for line in cleaned[:4500].splitlines():
         s = line.strip()
         if not s:
             continue
         if _ANY_HEADING_RE.match(s):
-            in_negative_section = bool(_NEGATIVE_HEADING_RE.match(s))
+            in_ignored_section = bool(_NEGATIVE_HEADING_RE.match(s) or _PREAMBLE_HEADING_RE.match(s))
             continue
-        if in_negative_section or _NEGATIVE_TRIGGER_LINE_RE.search(s):
+        if in_ignored_section or _NEGATIVE_TRIGGER_LINE_RE.search(s):
             continue
         if _TRIGGER_LINE_RE.search(s):
             norm_s = " ".join(s.lower().split())

@@ -5,9 +5,10 @@ import time
 from typing import Any, Optional, Set
 
 from taxonomy.models import GateResult
+from taxonomy.pragmatics import MAX_DIRECTIVE_CHARS, classify_speech_act
 
 # Maximum prompt length evaluated to guarantee sub-millisecond execution and ReDoS immunity
-MAX_PROMPT_CHARS = 2048
+MAX_PROMPT_CHARS = MAX_DIRECTIVE_CHARS
 
 # Conversational / trivial prompts to bypass immediately (Tier 0)
 CASUAL_EXACT_MATCHES = frozenset({
@@ -64,49 +65,50 @@ DOMAIN_PATTERNS = [
     # Auth & API & Backend
     re.compile(r"\b(?:jwt|authentication|auth|refresh token|oauth|login page|password hashing|endpoint|backend|rest api|graphql|grpc)\b", re.I),
     # Smart Contract & Security
-    re.compile(r"\b(?:smart contract|smart-contract|erc-20|erc-721|erc-1155|solidity|reentrancy|defi|audit|flash loan|evm|foundry|hardhat|ethers|ethers\.js|web3\.js)\b", re.I),
+    re.compile(r"\b(?:smart contract|smart-contract|erc-20|erc-721|erc-1155|solidity|reentrancy|defi|flash loan|evm|foundry|hardhat|ethers|ethers\.js|web3\.js|oracle\s+manipulation|lending\s+pool|liquidation\s+contract)\b", re.I),
+    re.compile(r"\b(?:(?:security|smart[\s-]contract|ci|code|accessibility|devex|test)\s+audit|audit\s+(?:this|our|the)\s+(?:contract|code|ci|repo|workflow|security|prose|agent|ui|animations?))\b", re.I),
     # QA, Testing, Quality Gate
     re.compile(r"\b(?:pytest|integration tests?|e2e tests?|quality gate|lint and typecheck|ci pipeline|test suite|verification|pyright|mypy|static analysis|typecheck|type-check)\b", re.I),
     # Database, SQL & Storage
-    re.compile(r"\b(?:postgresql|postgres|mysql|sqlite|prisma|supabase|sql queries|database query|database schema|redis|cte|common table expression|subquery)\b", re.I),
+    re.compile(r"\b(?:postgresql|postgres|mysql|sqlite|prisma|supabase|sql queries|database query|database schema|redis|cte|common table expression|subquery|database\b[^.!?\n]{0,30}\b(?:choking|spike|overload|stalling|deadlock|bottleneck))\b", re.I),
     # Security, Vulnerability & CVEs
-    re.compile(r"\b(?:cve|vulnerabilit(?:y|ies)|secret leaks?|owasp|semgrep|snyk|security scan|security scanner|token vault)\b", re.I),
+    re.compile(r"\b(?:cve|vulnerabilit(?:y|ies)|secret leaks?|owasp|semgrep|snyk|security scan|security scanner|token vault|pii|idor|ssrf|xss)\b", re.I),
     # Exceptions & Stack Traces (Bugs / Crashes)
     re.compile(r"\b(?:exception|traceback|syntaxerror|typeerror|referenceerror|nullpointerexception|indexoutofboundsexception|runtimeerror|panic)\b", re.I),
     # Performance & Concurrency & React/Next.js Optimization
     re.compile(r"\b(?:memory leak|p99|latency|load testing|profiling|thread pool|concurrency|websocket cluster)\b", re.I),
     re.compile(r"\b(?:react|nextjs|next\.js|ssr|rsc|suspense|waterfall|bundle size|rerender|hydration)\b", re.I),
     # UI / Design Engineering / Marketing / Product / Cleanup / Animation
-    re.compile(r"\b(?:website|webpage|landing page|landing-page|marketing|portfolio|showcase|one-pager|hero section|scrollytelling)\b", re.I),
+    re.compile(r"\b(?:website|webpage|landing page|landing-page|marketing\s+(?:site|website|page|landing|copy|fluff|button|hero)|portfolio|showcase|one-pager|hero section|scrollytelling)\b", re.I),
     re.compile(r"\b(?:navbar|hamburger menu|tailwind|wcag|accessible|accessibility|dark-mode|design system|design tokens|micro-interactions)\b", re.I),
-    re.compile(r"\b(?:whiteboard canvas|fluid animations|visual styling|widget|interactive html|generative ui|card-widget)\b", re.I),
-    re.compile(r"\b(?:dashboard|saas|admin settings|web-app|web app|onboarding|product-ui|documentation|blog)\b", re.I),
-    re.compile(r"\b(?:unslop|vibecoded|vibe-coded|ai-slop|generic-ui|restyle|redesign|isolated-component|single-component|prototype)\b", re.I),
-    re.compile(r"\b(?:animations?|animate|motion|transitions?|easing|spring|cubic-bezier|framer-motion)\b", re.I),
+    re.compile(r"\b(?:whiteboard canvas|fluid animations|visual styling|widget|interactive html|generative ui|card-widget|font pairings)\b", re.I),
+    re.compile(r"\b(?:dashboard|saas\s+(?:dashboard|app|ui|interface|application|settings|landing)|admin settings|web-app|web app|onboarding|product-ui|documentation\s+(?:site|website|page|pages|generator)|api documentation|blog\s+(?:post|layout|site|website|template|writing|prose))\b", re.I),
+    re.compile(r"\b(?:unslop|vibecoded|vibe-coded|ai-slop|generic-ui|restyle|redesign|isolated-component|single-component|(?:throwaway|ui|state(?:\s+machine)?|clickable|interactive|fast)\s+prototype)\b", re.I),
+    re.compile(r"\b(?:animations?|animate|framer-motion|prefers-reduced-motion|(?:ui|page|css|keyframe|smooth)\s+transitions?|transition\s+choreography|(?:ui|spring|fluid)\s+motion|motion\s+design|easing|spring\s+(?:physics|animations?|motion|choreography|boot|framework)|cubic-bezier)\b", re.I),
     # Architecture & Orchestration & GitHub OSS
-    re.compile(r"\b(?:microservice|microservices|scaffold|refactor|monolith|monolithic|architecture|architectural|full-stack)\b", re.I),
+    re.compile(r"\b(?:microservice|microservices|scaffold|refactor|monolith|monolithic|architecture|architectural|full-stack|system\s+design)\b", re.I),
     re.compile(r"\b(?:courtroom|jury|adversarial|verdict|cross-examination)\b", re.I),
-    re.compile(r"\b(?:github|pull request|pull-request|triage|issue)\b", re.I),
+    re.compile(r"\b(?:github|pull request|pull-request|triage\s+(?:issues?|prs?|bugs?|tickets?)|(?:github|jira|linear)\s+issues?|issue\s+tracker)\b", re.I),
     # Platform, Automation, Plugins & Customization
     re.compile(r"\b(?:cron|scheduled task|recurring task|automation|automate|cron job)\b", re.I),
     re.compile(r"\b(?:install plugin|marketplace plugin|mcp server|customization|skill-creator|find-skills)\b", re.I),
     # CLI, Systems, Parsers, Compilers & Pipelines (ISS-12)
-    re.compile(r"\b(?:cli|parser|lexer|compiler|interpreter|sdk|daemon|middleware|pipeline|worker|queue|subprocess|threading|multiprocessing)\b", re.I),
+    re.compile(r"\b(?:cli|parser|lexer|compiler|interpreter|sdk|daemon|middleware|pipeline|worker|queue|subprocess|threading|multiprocessing|(?:background|worker)\s+jobs?)\b", re.I),
     # Languages, Runtimes & Cloud (ISS-12)
-    re.compile(r"\b(?:python|rust|golang|typescript|javascript|nodejs|node\.js|fastapi|flask|django|express|actix|tokio|spring|docker|kubernetes|k8s|terraform|ansible)\b", re.I),
+    re.compile(r"\b(?:python|rust|golang|typescript|javascript|nodejs|node\.js|fastapi|flask|django|express|actix|tokio|spring\s+boot|docker|kubernetes|k8s|terraform|ansible)\b", re.I),
     # VCS & CI/CD (ISS-12)
-    re.compile(r"\b(?:git|pull-request|commit|branch|rebase|ci/cd|github actions|workflow)\b", re.I),
+    re.compile(r"\b(?:git|pull-request|(?:git|feature|main|master|release)\s+branch|branch\s+(?:diff|changes?|merge|rebase)|git\s+commit|commit\s+(?:history|message|diff|changes?)|rebase|ci/cd|github actions|(?:agent|ci|engineering|github|release|tdd|deploy)\s+workflows?)\b", re.I),
     # Stack & Engineering Workflow Triggers (gstack, astack, pstack, mstack)
     re.compile(
         r"\b(?:gstack|pstack|mstack|astack|poteto|poteto-mode|karpathy|autoresearch|"
         r"grill-me|grill me|office-hours|office hours|tdd|test-driven|domain modeling|"
-        r"blast radius|code review|pre-landing|sharpen|reframe|wayfinder|handoff|"
-        r"retrospective|retro|diagnose|statechart|ship pr|ship this|gstack-ship)\b",
+        r"blast radius|code review|pre-landing|wayfinder|handoff|"
+        r"(?:team|weekly|sprint|coding)\s+retro|retrospective|diagnose\s+(?:this|the|a)?\s*(?:bug|crash|error|failure|deadlock|leak|regression|latency)|statechart|ship pr|ship this|gstack-ship)\b",
         re.I,
     ),
-    # Explicit leading /slash invocation (excluding filesystem paths like /etc/hosts) and natural-language pool triggers
+    # Explicit leading/inline /skill invocation (excluding native commands & paths) and natural-language pool triggers
     re.compile(
-        r"^\s*/[a-zA-Z][a-zA-Z0-9_-]{1,63}(?![/.\w-])"
+        r"(?:^|[\s\"'`(\[{])/(?!(?:btw|plan|goal|schedule|teamwork|boost|learn|tmp|etc|var|usr|bin|sbin|opt|dev|proc|sys|home|root|mnt|lib|api)\b)[a-zA-Z][a-zA-Z0-9_-]{1,63}(?![/.\w-])"
         r"|\blocalhost(?::\d+)?\b|\b127\.0\.0\.1(?::\d+)?\b"
         r"|\bpdf\s+(?:report|document|file|export|generation|template)\b"
         r"|\b(?:make|create|generate|build|export|render|save|turn|convert)\b[^.!?\n]{0,30}\bpdf\b"
@@ -134,7 +136,7 @@ STRONG_ENGINEERING_VERBS = frozenset({
 
 # Contextual engineering action verbs that trigger routing when paired with technical context (ISS-12)
 CONTEXTUAL_ACTION_VERBS = frozenset({
-    "build", "implement", "create", "develop", "design", "migrate", "debug",
+    "add", "build", "implement", "create", "develop", "design", "migrate", "debug",
     "fix", "deploy", "test", "secure", "configure", "integrate", "setup",
     "wire", "patch", "parse", "instrument", "schedule", "polish", "style",
     "enhance", "craft", "clean", "remove", "strip", "scan", "review", "write", "run",
@@ -155,6 +157,7 @@ TECH_CONTEXT_NOUNS = frozenset({
     "pod", "deployment", "manifest", "package", "library", "plugin", "extension",
     "hook", "test", "tests", "spec", "suite", "mock", "fixture", "contract",
     "wallet", "vault", "staking", "ledger", "database", "frontend", "backend",
+    "timeout", "timeouts", "retry", "retries", "callback", "callbacks", "sql",
     "panel", "panels", "spacing", "gradient", "gradients", "shadow", "shadows",
     "clutter", "noise", "hierarchy", "diff", "kanban", "cve", "vulnerability",
     "vulnerabilities", "leak", "leaks", "cte", "sql", "exception", "traceback",
@@ -176,7 +179,10 @@ class CompoundGate:
         self.route_tier_1 = route_tier_1
         if enable_semantic_fallback:
             from taxonomy.semantic_gate import IntentClusterFallbackGate
-            self._semantic_fallback = IntentClusterFallbackGate(semantic_provider=semantic_provider)
+            self._semantic_fallback = IntentClusterFallbackGate(
+                min_intent_hits=2,
+                semantic_provider=semantic_provider,
+            )
         else:
             self._semantic_fallback = None
 
@@ -190,10 +196,30 @@ class CompoundGate:
     def _evaluate_internal(self, prompt: str) -> GateResult:
         start_time = time.perf_counter()
         clean = prompt.strip()
-        
-        # Hard prompt cap to guarantee predictable performance
-        capped = clean[:MAX_PROMPT_CHARS] if len(clean) > MAX_PROMPT_CHARS else clean
-        lower = capped.lower()
+
+        # 0. Fast zero-I/O speech-act & directive extraction
+        speech = classify_speech_act(clean, max_chars=MAX_PROMPT_CHARS)
+        directive = speech.directive
+        positive_text = speech.negation.positive_text
+        pasted_signals = directive.pasted_signals
+        eval_text = f"{positive_text} {pasted_signals}".strip() if pasted_signals else positive_text
+        if not eval_text:
+            eval_text = directive.directive_text
+        lower = eval_text.lower()
+
+        # Explicit non-native /skill slash command bypasses casual/explanation vetoes
+        if speech.act == "explicit_slash":
+            elapsed = (time.perf_counter() - start_time) * 1000
+            return GateResult(should_route=True, tier=2, reason="explicit_slash (tier 2)", latency_ms=elapsed)
+
+        if speech.should_veto:
+            elapsed = (time.perf_counter() - start_time) * 1000
+            return GateResult(
+                should_route=False,
+                tier=speech.tier,
+                reason=speech.reason or speech.act,
+                latency_ms=elapsed,
+            )
 
         # 1. Exact casual match check (Tier 0)
         if lower in CASUAL_EXACT_MATCHES:
@@ -208,19 +234,19 @@ class CompoundGate:
 
         # 3. Suppress casual metaphors containing engineering words ("build a habit", "implement a joke") (Tier 0)
         for pat in CASUAL_METAPHOR_PATTERNS:
-            if pat.search(capped):
+            if pat.search(eval_text):
                 elapsed = (time.perf_counter() - start_time) * 1000
                 return GateResult(should_route=False, tier=0, reason="casual_metaphor_suppressed", latency_ms=elapsed)
 
         # 4. Conceptual explanations (Tier 0)
         for pat in EXPLANATION_PATTERNS:
-            if pat.search(capped):
+            if pat.search(eval_text):
                 elapsed = (time.perf_counter() - start_time) * 1000
                 return GateResult(should_route=False, tier=0, reason="educational_explanation", latency_ms=elapsed)
 
         # 5. Micro-fixes / targeted single-specialist query (Tier 1, ISS-13)
         for pat in MICRO_FIX_PATTERNS:
-            if pat.search(capped):
+            if pat.search(eval_text):
                 elapsed = (time.perf_counter() - start_time) * 1000
                 if self.route_tier_1:
                     return GateResult(
@@ -238,7 +264,7 @@ class CompoundGate:
                     )
 
         # 6. Domain Engineering Pattern match (Tier 2 or 3)
-        matched_domain = bool(_COMBINED_DOMAIN_PATTERN.search(capped))
+        matched_domain = bool(_COMBINED_DOMAIN_PATTERN.search(eval_text))
 
         # Check action verbs and technical context tokens (ISS-12: preserving 2-letter tokens like 'ui', 'db', 'qa', 'go')
         raw_tokens = re.findall(r"\b[a-z0-9_.-]{2,30}\b", lower)
@@ -296,7 +322,7 @@ class CompoundGate:
         )
 
         if self._semantic_fallback:
-            promoted = self._semantic_fallback.evaluate_fallback(capped, fallback_res)
+            promoted = self._semantic_fallback.evaluate_fallback(eval_text, fallback_res)
             promoted.latency_ms = (time.perf_counter() - start_time) * 1000
             return promoted
 

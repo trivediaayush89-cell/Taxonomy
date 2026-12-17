@@ -1,58 +1,19 @@
-"""Fail-open, deduplicated PreInvocation hook runner for Google Antigravity."""
+"""Fail-open, daemon-accelerated, stateful multi-turn hook runner for Google Antigravity."""
 
 from __future__ import annotations
 
-import hashlib
+import argparse
 import json
 import os
 from pathlib import Path
 import re
 import sys
-import time
+import threading
 from typing import Any, Dict, List, Optional
 
+from taxonomy.pragmatics import NATIVE_SLASH_COMMANDS, _UNIX_PATH_NAMES
+
 _SLASH_COMMAND_RE = re.compile(r"(?:^|[\s\"'`(\[{])/([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})(?![/.\w-])")
-_MAX_STATE_ENTRIES = 100
-
-
-def get_hook_state_path() -> Path:
-    """Resolve rolling hook deduplication state path."""
-    override = os.getenv("TAXONOMY_HOOK_STATE_PATH", "").strip()
-    if override:
-        return Path(override).expanduser()
-    return Path("~/.gemini/antigravity/taxonomy_hook_state.json").expanduser()
-
-
-def _load_hook_state(state_path: Path) -> Dict[str, Dict[str, Any]]:
-    try:
-        if not state_path.is_file():
-            return {}
-        data = json.loads(state_path.read_text(encoding="utf-8"))
-        convs = data.get("conversations", {}) if isinstance(data, dict) else {}
-        return dict(convs) if isinstance(convs, dict) else {}
-    except Exception:
-        return {}
-
-
-def _save_hook_state(state_path: Path, conversations: Dict[str, Dict[str, Any]]) -> None:
-    try:
-        if len(conversations) > _MAX_STATE_ENTRIES:
-            ordered = sorted(
-                conversations.items(),
-                key=lambda kv: float(kv[1].get("ts", 0.0)) if isinstance(kv[1], dict) else 0.0,
-                reverse=True,
-            )[:_MAX_STATE_ENTRIES]
-            conversations = dict(ordered)
-
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = state_path.with_name(f"{state_path.name}.tmp.{os.getpid()}")
-        tmp_path.write_text(
-            json.dumps({"version": 1, "conversations": conversations}, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp_path, state_path)
-    except Exception:
-        pass
 
 
 def _extract_prompt_and_workspace(payload: Dict[str, Any]) -> tuple[str, Optional[str]]:
@@ -79,9 +40,14 @@ def _extract_prompt_and_workspace(payload: Dict[str, Any]) -> tuple[str, Optiona
     return prompt, workspace
 
 
-def _resolve_slash_prefer(prompt: str, indexer: Any) -> Optional[str]:
+def _resolve_slash_prefers(prompt: str, indexer: Any) -> List[str]:
+    """Resolve ALL explicit non-native /skill slash tokens in order (Issue 21)."""
+    prefers: List[str] = []
+    seen = set()
     for m in _SLASH_COMMAND_RE.finditer(prompt):
         token = m.group(1).lower()
+        if token in NATIVE_SLASH_COMMANDS or token in _UNIX_PATH_NAMES:
+            continue
         candidates = [
             token,
             f"gstack-{token}",
@@ -93,15 +59,26 @@ def _resolve_slash_prefer(prompt: str, indexer: Any) -> Optional[str]:
         for cand in candidates:
             sk = indexer.get_skill(cand)
             if sk is not None and getattr(sk, "status", "active") != "deprecated":
-                return sk.name
-    return None
+                if sk.name not in seen:
+                    prefers.append(sk.name)
+                    seen.add(sk.name)
+                break
+    return prefers
+
+
+def _resolve_slash_prefer(prompt: str, indexer: Any) -> Optional[str]:
+    """Backward-compatible single-target helper returning the first /slash skill match."""
+    prefers = _resolve_slash_prefers(prompt, indexer)
+    return prefers[0] if prefers else None
 
 
 def run_hook(
     raw_stdin: Optional[str] = None,
     skills_roots: Optional[List[Path | str]] = None,
+    event: str = "pre-invocation",
+    bypass_daemon: bool = False,
 ) -> str:
-    """Evaluate an Antigravity PreInvocation stdin JSON payload and return stdout JSON."""
+    """Evaluate an Antigravity PreInvocation, PostToolUse, or Stop hook JSON payload cleanly."""
     if raw_stdin is None:
         if sys.stdin is None or sys.stdin.isatty():
             return "{}"
@@ -119,21 +96,78 @@ def run_hook(
     if not isinstance(payload, dict):
         return "{}"
 
+    ev = (event or "pre-invocation").strip().lower()
+
+    # Fast path via warm loopback daemon when custom skills_roots aren't overridden
+    if not bypass_daemon and skills_roots is None:
+        from taxonomy.daemon import try_forward_to_daemon
+        forwarded = try_forward_to_daemon(ev, payload)
+        if forwarded is not None:
+            return forwarded
+
+    if ev in ("post-tool", "post_tool", "post-tool-use", "post_tool_use", "posttooluse"):
+        from taxonomy.session_memory import handle_post_tool_use
+        return json.dumps(handle_post_tool_use(payload))
+    if ev == "stop":
+        from taxonomy.session_memory import handle_stop
+        return json.dumps(handle_stop(payload))
+
     prompt, workspace = _extract_prompt_and_workspace(payload)
     if not prompt:
         return "{}"
 
-    conv_id = str(payload.get("conversationId") or "").strip()
-    prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:16]
+    from taxonomy.gate import CASUAL_EXACT_MATCHES, CASUAL_PREFIXES
+    from taxonomy.pragmatics import classify_speech_act
+    from taxonomy.session_memory import (
+        augment_followup_prompt,
+        check_and_record_turn_dedup,
+        get_hook_state_path,
+        is_followup_prompt,
+        record_pre_invocation_outcome,
+    )
+
+    # Zero-I/O speech-act & casual fast-path BEFORE any disk/cache/session state touch (Issue 22)
+    prag_fast = classify_speech_act(prompt)
+    followup_hint = is_followup_prompt(prompt)
+    low_clean = (prag_fast.directive.directive_text or "").strip().lower()
+    if not followup_hint and not prag_fast.directive.explicit_skill_slashes:
+        if prag_fast.should_veto:
+            return "{}"
+        if low_clean in CASUAL_EXACT_MATCHES or any(low_clean.startswith(p) for p in CASUAL_PREFIXES):
+            return "{}"
+
+    conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+    turn_id = payload.get("turnId") or payload.get("stepId") or payload.get("invocationId")
     state_path = get_hook_state_path()
 
-    if conv_id:
-        state = _load_hook_state(state_path)
-        prev = state.get(conv_id)
-        if isinstance(prev, dict) and prev.get("prompt_hash") == prompt_hash:
-            return "{}"
-        state[conv_id] = {"prompt_hash": prompt_hash, "ts": time.time()}
-        _save_hook_state(state_path, state)
+    if conv_id and check_and_record_turn_dedup(
+        conv_id=conv_id,
+        prompt=prompt,
+        turn_id=str(turn_id) if turn_id is not None else None,
+        state_path=state_path,
+    ):
+        return "{}"
+
+    (
+        effective_prompt,
+        merged_prefers,
+        extra_files,
+        extra_err,
+        recently_injected,
+    ) = augment_followup_prompt(
+        conv_id=conv_id,
+        prompt=prompt,
+        prefers=[],
+        state_path=state_path,
+    )
+    if prag_fast.should_veto and not merged_prefers and not prag_fast.directive.explicit_skill_slashes:
+        return "{}"
+    if (
+        not merged_prefers
+        and not prag_fast.directive.explicit_skill_slashes
+        and (low_clean in CASUAL_EXACT_MATCHES or any(low_clean.startswith(p) for p in CASUAL_PREFIXES))
+    ):
+        return "{}"
 
     from taxonomy import hook as _hook_mod
     from taxonomy.adapters import get_adapter
@@ -143,25 +177,77 @@ def run_hook(
     if skills_roots is not None:
         if _hook_mod._GLOBAL_INDEXER is None or _hook_mod._GLOBAL_ROOTS_KEY != _hook_mod._normalize_roots_key(skills_roots):
             _hook_mod.init_dispatcher(skills_roots=skills_roots, max_skills=3, workspace_root=workspace)
-    elif _hook_mod._GLOBAL_INDEXER is None:
-        _hook_mod.init_dispatcher(max_skills=3, workspace_root=workspace)
+    else:
+        default_key = _hook_mod._normalize_roots_key(None)
+        if _hook_mod._GLOBAL_INDEXER is None or _hook_mod._GLOBAL_ROOTS_KEY != default_key:
+            _hook_mod.init_dispatcher(max_skills=3, workspace_root=workspace)
 
     indexer = _hook_mod._GLOBAL_INDEXER or SkillIndexer(skills_roots)
-    prefer = _resolve_slash_prefer(prompt, indexer)
-    force_route = prefer is not None
+    slash_prefers = _resolve_slash_prefers(prompt, indexer)
+    for sp in slash_prefers:
+        if sp not in merged_prefers:
+            merged_prefers.insert(0, sp)
+    force_route = len(merged_prefers) > 0
+
+    effective_max_skills = max(3, len(merged_prefers))
+    enable_attribution = not bool(os.getenv("PYTEST_CURRENT_TEST")) or (
+        os.getenv("TAXONOMY_ENABLE_ATTRIBUTION", "").strip().lower() in {"1", "true", "yes"}
+    )
 
     result = _hook_mod.dispatch_prompt(
-        prompt=prompt,
+        prompt=effective_prompt,
         skills_roots=skills_roots,
-        max_skills=3,
+        max_skills=effective_max_skills,
         force_route=force_route,
-        prefer=prefer,
+        prefer=merged_prefers or None,
         workspace_root=workspace,
+        record_attribution=False,
+        touched_files=extra_files,
+        error_text=extra_err,
+        record_usage=False,
     )
+
+    dispatch_mode = getattr(result, "dispatch_mode", "direct")
+    if (
+        dispatch_mode == "direct"
+        and not result.shadow_mode
+        and not result.abstained
+        and result.selected_skills
+        and os.getenv("TAXONOMY_DISABLE_USAGE_TRACKING", "").strip().lower() not in {"1", "true", "yes"}
+    ):
+        _hit_names = [s.name for s in result.selected_skills]
+
+        def _record_usage_hits(names: List[str] = _hit_names) -> None:
+            try:
+                from taxonomy.tracker import UsageTracker
+                UsageTracker().record_hits(names)
+            except Exception:
+                pass
+
+        if os.getenv("TAXONOMY_DAEMON_ASYNC_PERSIST", "").strip().lower() in {"1", "true", "yes"}:
+            threading.Thread(target=_record_usage_hits, daemon=True).start()
+        else:
+            _record_usage_hits()
+
+    attribution_id = result.attribution_id
+    if dispatch_mode == "direct" and enable_attribution and not result.shadow_mode and not result.abstained and result.selected_skills:
+        resolver_obj = _hook_mod._GLOBAL_RESOLVER
+        tracker_obj = getattr(resolver_obj, "efficacy_tracker", None) if resolver_obj else None
+        if tracker_obj is not None:
+            try:
+                eff_sess = tracker_obj.start_session(
+                    skills=[s.name for s in result.selected_skills],
+                    prompt=prompt,
+                    workspace_root=Path(workspace) if workspace else None,
+                )
+                attribution_id = eff_sess.session_id
+                result.attribution_id = attribution_id
+            except Exception:
+                pass
 
     resolver = _hook_mod._GLOBAL_RESOLVER
     fallbacks = []
-    if result.selected_skills:
+    if dispatch_mode == "direct" and result.selected_skills:
         sel_names = {s.name for s in result.selected_skills}
         scored_runners = sorted(
             (n for n, sc in result.skill_scores.items() if n not in sel_names and sc.final_score > 0),
@@ -175,40 +261,66 @@ def run_hook(
                     break
 
     shortlist_candidates = None
-    if getattr(result, "dispatch_mode", "direct") == "shortlist" and result.skill_scores:
+    if dispatch_mode == "shortlist" and result.skill_scores:
         all_scored = sorted(
             (n for n, sc in result.skill_scores.items() if sc.final_score > 0),
             key=lambda n: (-result.skill_scores[n].final_score, n),
         )
-        # Prefer genuine scored candidates over synthetic base_score=2.0 triad partners when >= 2 lexical matches exist
-        lexical_first = [n for n in all_scored if result.skill_scores[n].base_score != 2.0]
-        ordered_names = lexical_first if len(lexical_first) >= 2 else all_scored
+        # Filter out synthetic triad/prereq additions using explicit selection_source (Issue 26)
+        primary_scored = [
+            n for n in all_scored
+            if getattr(result.skill_scores[n], "selection_source", "lexical") not in ("triad", "prereq")
+        ]
+        ordered_names = primary_scored if len(primary_scored) >= 2 else all_scored
         shortlist_candidates = []
         for name in ordered_names:
             sk = indexer.get_skill(name)
             if sk and sk.status != "deprecated" and not (resolver and resolver._is_skill_trust_blocked(sk)):
                 shortlist_candidates.append(sk)
-                if len(shortlist_candidates) >= 5:
+                if len(shortlist_candidates) >= 12:
                     break
 
+    suppress_body_skills = set(recently_injected) - set(slash_prefers)
     adapter = get_adapter("antigravity-hook")
     adapter_payload = adapter.build_payload(
         result,
         prompt,
         fallback_candidates=fallbacks,
         shortlist_candidates=shortlist_candidates,
+        suppress_body_skills=suppress_body_skills,
     )
+
+    if conv_id and not result.shadow_mode:
+        shortlist_names = [s.name for s in (shortlist_candidates or [])[:5]] if dispatch_mode == "shortlist" else []
+        record_pre_invocation_outcome(
+            conv_id=conv_id,
+            prompt=prompt,
+            dispatch_mode="abstain" if result.abstained else dispatch_mode,
+            selected_skills=[s.name for s in result.selected_skills],
+            shortlist_names=shortlist_names,
+            attribution_id=result.attribution_id,
+            workspace_root=workspace,
+            state_path=state_path,
+        )
+
     return adapter.format_output(adapter_payload, as_json=True)
 
 
 def main() -> None:
-    """CLI entrypoint for Antigravity hooks.json PreInvocation command."""
+    """CLI entrypoint for Antigravity hooks.json PreInvocation / PostToolUse / Stop commands."""
     try:
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument(
+            "--event",
+            type=str,
+            default=os.getenv("TAXONOMY_HOOK_EVENT", "pre-invocation"),
+        )
+        args, _unknown = parser.parse_known_args()
         if hasattr(sys.stdin, "reconfigure"):
             sys.stdin.reconfigure(encoding="utf-8", errors="replace")
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        print(run_hook())
+        print(run_hook(event=args.event))
     except Exception:
         print("{}")
 

@@ -459,6 +459,8 @@ def build_antigravity_hook_context(
     max_single_skill_bytes: int = 4500,
     max_shortlist_items: int = 5,
     max_shortlist_bytes: int = 1400,
+    suppress_body_skills: Optional[set[str]] = None,
+    preloaded_bodies: Optional[Dict[str, str]] = None,
 ) -> str:
     """Build confidence-aware, byte-bounded progressive disclosure instructions for Antigravity hooks."""
     if result.shadow_mode or result.abstained:
@@ -469,7 +471,7 @@ def build_antigravity_hook_context(
         return ""
 
     if dispatch_mode == "shortlist":
-        pool: List[SkillMetadata] = []
+        raw_pool: List[SkillMetadata] = []
         seen: set[str] = set()
         source_list = (
             shortlist_candidates
@@ -480,12 +482,15 @@ def build_antigravity_hook_context(
             if cand.name in seen or getattr(cand, "status", "active") == "deprecated":
                 continue
             seen.add(cand.name)
-            pool.append(cand)
-            if len(pool) >= max_shortlist_items:
-                break
+            raw_pool.append(cand)
 
-        if not pool:
+        if not raw_pool:
             return ""
+
+        from taxonomy.semantic_brain import deduplicate_siblings
+        ordered_names = deduplicate_siblings([c.name for c in raw_pool], limit=max_shortlist_items, max_per_cluster=2)
+        by_name = {c.name: c for c in raw_pool}
+        pool = [by_name[n] for n in ordered_names if n in by_name]
 
         rel_margin = float(getattr(result, "relative_margin", 0.0))
         header = (
@@ -500,10 +505,15 @@ def build_antigravity_hook_context(
         for idx, cand in enumerate(pool, start=1):
             cand_path = _skill_md_posix_path(cand)
             prov = f" ({cand.provenance})" if getattr(cand, "provenance", None) else ""
-            summary = _compact_one_line(cand.description, 60)
             path_part = f" -> `{cand_path}`" if cand_path else ""
+            # Prefer richer 115-char summary, degrading gracefully to 70 chars if byte ceiling approaches
+            summary = _compact_one_line(cand.description, 115)
             line = f"{idx}. `{cand.name}` [{cand.category}]{prov}: {summary}{path_part}\n"
             line_bytes = len(line.encode("utf-8"))
+            if (used_bytes + line_bytes) > max_shortlist_bytes and lines:
+                shorter = _compact_one_line(cand.description, 70)
+                line = f"{idx}. `{cand.name}` [{cand.category}]{prov}: {shorter}{path_part}\n"
+                line_bytes = len(line.encode("utf-8"))
             if (used_bytes + line_bytes) <= max_shortlist_bytes or not lines:
                 lines.append(line)
                 used_bytes += line_bytes
@@ -522,6 +532,7 @@ def build_antigravity_hook_context(
     footer = "\n</taxonomy-dispatch>"
     used_bytes = len((header + footer).encode("utf-8"))
     parts: List[str] = [header]
+    suppressed = suppress_body_skills or set()
 
     for s in result.selected_skills:
         skill_path = _skill_md_posix_path(s)
@@ -535,7 +546,20 @@ def build_antigravity_hook_context(
             meta_lines.append(f"- **Path**: `{skill_path}`")
         meta_block = "\n".join(meta_lines)
 
-        instructions = s.get_full_instructions()
+        if s.name in suppressed and skill_path:
+            pointer = f"{meta_block}\n- **Runbook**: Already loaded earlier in this session (`read_file(\"{skill_path}\")` if needed)."
+            pointer_bytes = len(pointer.encode("utf-8"))
+            if (used_bytes + pointer_bytes) <= max_total_bytes or len(parts) == 1:
+                parts.append(pointer)
+                used_bytes += pointer_bytes
+            continue
+
+        if preloaded_bodies is not None and s.name in preloaded_bodies:
+            instructions = preloaded_bodies[s.name]
+        else:
+            instructions = s.get_full_instructions()
+            if preloaded_bodies is not None:
+                preloaded_bodies[s.name] = instructions
         body_bytes = len(instructions.encode("utf-8")) if instructions else 0
         inline_block = f"{meta_block}\n\n{instructions}" if instructions else meta_block
         inline_bytes = len(inline_block.encode("utf-8"))
@@ -588,11 +612,15 @@ class AntigravityHookAdapter(BaseAgentAdapter):
         prompt: str,
         fallback_candidates: Optional[List[SkillMetadata]] = None,
         shortlist_candidates: Optional[List[SkillMetadata]] = None,
+        suppress_body_skills: Optional[set[str]] = None,
     ) -> AdapterPayload:
+        bodies: Dict[str, str] = {}
         context = build_antigravity_hook_context(
             result,
             fallback_candidates=fallback_candidates,
             shortlist_candidates=shortlist_candidates,
+            suppress_body_skills=suppress_body_skills,
+            preloaded_bodies=bodies,
         )
         selected_names = [s.name for s in result.selected_skills]
 
@@ -610,7 +638,6 @@ class AntigravityHookAdapter(BaseAgentAdapter):
             }
 
         summaries = [s.to_summary() for s in (fallback_candidates or [])]
-        bodies = {s.name: s.get_full_instructions() for s in result.selected_skills}
 
         return AdapterPayload(
             agent=self.agent_name,

@@ -1,5 +1,6 @@
 """SRE Telemetry, latency tracking, and persistent structured metric aggregation."""
 
+import atexit
 from contextlib import contextmanager
 import json
 import math
@@ -17,6 +18,10 @@ from taxonomy.locking import atomic_replace_with_retry, cross_process_lock
 DEFAULT_TELEMETRY_PATH = Path(
     os.getenv("TAXONOMY_TELEMETRY_PATH", "~/.gemini/antigravity/taxonomy_telemetry.json")
 ).expanduser()
+
+
+def _is_async_persist() -> bool:
+    return os.getenv("TAXONOMY_DAEMON_ASYNC_PERSIST", "").strip().lower() in {"1", "true", "yes"}
 
 
 @dataclass
@@ -57,9 +62,13 @@ class TelemetryCollector:
         self._user_overrides = 0
         self._cache_hits = 0
         self._overrides: List[dict] = []
+        self._dirty = False
+        self._loaded_once = False
+        self._flush_timer: Optional[threading.Timer] = None
 
         if self.persist:
             self._load()
+            self._loaded_once = True
 
     def _load(self) -> None:
         """Load persistent telemetry metrics from disk."""
@@ -92,25 +101,25 @@ class TelemetryCollector:
         except Exception:
             pass
 
-    def _save(self) -> None:
-        """Atomically persist telemetry metrics using temporary file and os.replace."""
-        if not self.persist:
-            return
+    def _build_payload(self) -> Dict[str, object]:
+        return {
+            "total_queries": self._routed_count + self._bypassed_count,
+            "routed": self._routed_count,
+            "bypassed": self._bypassed_count,
+            "tier_distribution": self._tier_distribution,
+            "shadow_predictions": self._shadow_predictions,
+            "user_overrides": self._user_overrides,
+            "cache_hits": self._cache_hits,
+            "gate_latencies": self._gate_latencies[-self.max_history:],
+            "resolve_latencies": self._resolve_latencies[-self.max_history:],
+            "overrides": self._overrides[-50:],
+            "last_updated": time.time(),
+        }
+
+    def _write_snapshot_sync(self, data: Dict[str, object]) -> None:
+        tmp_path: Optional[Path] = None
         try:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
-            data = {
-                "total_queries": self._routed_count + self._bypassed_count,
-                "routed": self._routed_count,
-                "bypassed": self._bypassed_count,
-                "tier_distribution": self._tier_distribution,
-                "shadow_predictions": self._shadow_predictions,
-                "user_overrides": self._user_overrides,
-                "cache_hits": self._cache_hits,
-                "gate_latencies": self._gate_latencies[-self.max_history:],
-                "resolve_latencies": self._resolve_latencies[-self.max_history:],
-                "overrides": self._overrides[-50:],
-                "last_updated": time.time(),
-            }
             tmp_path = self.log_path.with_name(
                 f"{self.log_path.name}.tmp.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}"
             )
@@ -118,21 +127,55 @@ class TelemetryCollector:
             atomic_replace_with_retry(tmp_path, self.log_path)
         except Exception:
             try:
-                if "tmp_path" in locals() and tmp_path.exists():
+                if tmp_path is not None and tmp_path.exists():
                     tmp_path.unlink()
             except Exception:
                 pass
 
+    def flush(self) -> None:
+        """Synchronously flush any dirty buffered telemetry snapshot to disk."""
+        with self._lock:
+            if self._flush_timer is not None:
+                self._flush_timer.cancel()
+                self._flush_timer = None
+            if not self.persist or not self._dirty:
+                return
+            data = self._build_payload()
+            self._dirty = False
+        with cross_process_lock(self.log_path):
+            self._write_snapshot_sync(data)
+
+    def _schedule_async_flush(self) -> None:
+        if self._flush_timer is not None:
+            return
+        timer = threading.Timer(0.75, self.flush)
+        timer.daemon = True
+        self._flush_timer = timer
+        timer.start()
+
+    def _save(self) -> None:
+        """Atomically persist telemetry metrics (or debounce in warm daemon mode)."""
+        if not self.persist:
+            return
+        if _is_async_persist():
+            self._dirty = True
+            self._schedule_async_flush()
+            return
+        self._write_snapshot_sync(self._build_payload())
+
     @contextmanager
     def _locked_mutation(self) -> Iterator[None]:
         """Serialize persistent telemetry read-modify-write across OS processes."""
-        if self.persist:
+        if self.persist and not _is_async_persist():
             with cross_process_lock(self.log_path):
                 with self._lock:
                     self._load()
                     yield
         else:
             with self._lock:
+                if self.persist and not self._loaded_once:
+                    self._load()
+                    self._loaded_once = True
                 yield
 
     def record_gate(self, tier: int, should_route: bool, latency_ms: float, reason: str) -> None:
@@ -310,3 +353,4 @@ telemetry = TelemetryCollector(
     persist=("pytest" not in sys.modules and "PYTEST_CURRENT_TEST" not in os.environ)
     or bool(os.getenv("TAXONOMY_TELEMETRY_PATH"))
 )
+atexit.register(telemetry.flush)

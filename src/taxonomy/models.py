@@ -109,6 +109,7 @@ class SkillScore:
     taste_bias: float = 0.0
     efficacy_bias: float = 0.0
     final_score: float = 0.0
+    selection_source: str = "lexical"  # "lexical", "hybrid", "semantic", "rerank", "triad", "prereq", "taste"
 
     def to_dict(self) -> dict:
         return {
@@ -117,6 +118,7 @@ class SkillScore:
             "taste_bias": round(self.taste_bias, 2),
             "efficacy_bias": round(self.efficacy_bias, 2),
             "final_score": round(self.final_score, 2),
+            "selection_source": self.selection_source,
         }
 
 

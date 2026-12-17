@@ -1944,6 +1944,38 @@ def cmd_override(args):
     print(f"[OK] Override recorded: predicted {routed_skills} -> actual {actual_skills}\n")
 
 
+def cmd_daemon(args):
+    """Manage the warm loopback daemon keeping catalog index + ONNX semantic brain hot in RAM."""
+    from taxonomy.daemon import (
+        DEFAULT_DAEMON_HOST,
+        daemon_status,
+        serve_daemon,
+        start_daemon_background,
+        stop_daemon,
+    )
+
+    action = getattr(args, "daemon_command", None) or "status"
+    host = getattr(args, "host", DEFAULT_DAEMON_HOST)
+    port = getattr(args, "port", None)
+    as_json = getattr(args, "json", False)
+
+    if action == "serve":
+        serve_daemon(host=host, port=port or 47824)
+        return
+    if action == "start":
+        res = start_daemon_background(host=host, port=port)
+    elif action == "stop":
+        res = stop_daemon(host=host, port=port)
+    else:
+        res = daemon_status(host=host, port=port)
+
+    if as_json:
+        print(json.dumps(res, indent=2))
+    else:
+        status_label = "RUNNING" if res.get("running") else ("STOPPED" if action == "stop" else "OFFLINE")
+        print(f"Taxonomy Daemon: {status_label} -> {json.dumps(res)}")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="taxonomy", description="Skill Taxonomy & Gated Dispatcher")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2190,6 +2222,25 @@ def main():
     p_bench.add_argument("--json", action="store_true", help="Output raw JSON metrics instead of text summary")
     p_bench.add_argument("--out", type=str, default=None, help="Optional path to write JSON metrics result")
     p_bench.set_defaults(func=cmd_benchmark)
+
+    # daemon
+    p_daemon = subparsers.add_parser("daemon", help="Manage warm loopback HTTP sidecar daemon (sub-15ms hooks)")
+    p_daemon.add_argument("--host", type=str, default="127.0.0.1", help="Loopback host (default: 127.0.0.1)")
+    p_daemon.add_argument("--port", type=int, default=None, help="Loopback port (default: 47824)")
+    p_daemon.add_argument("--json", action="store_true", help="Output daemon status in JSON format")
+    daemon_sub = p_daemon.add_subparsers(dest="daemon_command")
+    for sub_name, sub_help in (
+        ("start", "Start background warm loopback daemon"),
+        ("stop", "Stop running loopback daemon"),
+        ("status", "Check daemon health and loaded models"),
+        ("serve", "Run loopback daemon in foreground"),
+    ):
+        p_dsub = daemon_sub.add_parser(sub_name, help=sub_help)
+        p_dsub.add_argument("--host", type=str, default="127.0.0.1", help="Loopback host (default: 127.0.0.1)")
+        p_dsub.add_argument("--port", type=int, default=None, help="Loopback port (default: 47824)")
+        p_dsub.add_argument("--json", action="store_true", help="Output status as JSON")
+        p_dsub.set_defaults(func=cmd_daemon)
+    p_daemon.set_defaults(func=cmd_daemon)
 
     args = parser.parse_args()
     args.func(args)

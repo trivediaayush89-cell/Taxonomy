@@ -76,6 +76,9 @@ class ProjectFingerprint:
     is_fullstack: bool = False
     has_ios: bool = False
     has_github_workflows: bool = False
+    has_gbrain: bool = False
+    has_contracts: bool = False
+    has_frontend: bool = False
     scan_latency_ms: float = 0.0
 
     def to_dict(self) -> dict:
@@ -92,6 +95,9 @@ class ProjectFingerprint:
             "is_fullstack": self.is_fullstack,
             "has_ios": self.has_ios,
             "has_github_workflows": self.has_github_workflows,
+            "has_gbrain": self.has_gbrain,
+            "has_contracts": self.has_contracts,
+            "has_frontend": self.has_frontend,
             "scan_latency_ms": round(self.scan_latency_ms, 3),
         }
 
@@ -118,10 +124,15 @@ def _compute_cache_token(root: Path) -> Tuple[Tuple[str, ...], Tuple[Tuple[str, 
                 if name_lower in IGNORED_DIRS:
                     continue
                 try:
-                    if entry.is_file() and _is_manifest_file(name_lower):
+                    if entry.is_file() and (
+                        _is_manifest_file(name_lower)
+                        or name_lower in {"gbrain.json", "gbrain.sqlite", "gbrain.db"}
+                    ):
                         manifest_tokens.append((entry.name, entry.stat().st_mtime))
                     elif entry.is_dir():
-                        if name_lower.endswith((".xcodeproj", ".xcworkspace")):
+                        if name_lower in {".gbrain", "gbrain"}:
+                            workspace_dirs.append(entry.name)
+                        elif name_lower.endswith((".xcodeproj", ".xcworkspace")):
                             workspace_dirs.append(entry.name)
                         elif name_lower == ".github":
                             wf_dir = Path(entry.path) / "workflows"
@@ -617,6 +628,19 @@ def detect_project_fingerprint(
         except OSError:
             pass
 
+    # gbrain knowledge base / personal brain checkout check
+    has_gbrain = False
+    for gbrain_marker in (".gbrain", "gbrain.json", "gbrain.sqlite", "gbrain.db", "gbrain"):
+        marker_path = root / gbrain_marker
+        try:
+            if marker_path.exists():
+                has_gbrain = True
+                ecosystems.add("gbrain")
+                manifests.append(gbrain_marker)
+                break
+        except OSError:
+            pass
+
     # Determine domain categorization & full-stack detection
     is_fullstack = has_frontend and (has_backend or has_contracts)
     if is_fullstack:
@@ -677,6 +701,9 @@ def detect_project_fingerprint(
         is_fullstack=is_fullstack,
         has_ios=has_ios,
         has_github_workflows=has_github_workflows,
+        has_gbrain=has_gbrain,
+        has_contracts=has_contracts,
+        has_frontend=has_frontend,
         scan_latency_ms=elapsed_ms,
     )
 

@@ -16,7 +16,9 @@ DEV_IDIOM_EXPANSIONS: Tuple[Tuple[re.Pattern[str], Tuple[str, ...]], ...] = (
             r"(?:^|[\s\"'`(\[{])/compact(?![/.\w-])"
             r"|\b(?:brand\s+new|fresh|new)\s+(?:chat|session|conversation|thread)\b"
             r"|\bcompact\s+(?:this|the)\s+(?:chat|session|conversation)\b"
-            r"|\bcontext\s+window\s+(?:is\s+)?(?:full|limit|running\s+out)\b",
+            r"|\bcontext\s+window\s+(?:is\s+)?(?:full|limit|running\s+out)\b"
+            r"|\b(?:hand\s+(?:this\s+)?over\s+to\s+(?:my|a|the)\s+(?:coworker|teammate|colleague|agent|dev)"
+            r"|pick\s+up\s+where\s+we\s+left\s+off|summarize\s+where\s+we\s+left\s+off)\b",
             re.IGNORECASE,
         ),
         ("handoff", "session-handoff", "session", "compact", "continue", "fresh", "agent"),
@@ -26,28 +28,33 @@ DEV_IDIOM_EXPANSIONS: Tuple[Tuple[re.Pattern[str], Tuple[str, ...]], ...] = (
         re.compile(
             r"\b(?:break\s+(?:downstream|callers?|other\s+services?)"
             r"|downstream\s+(?:services?|callers?|impact|breakage)"
-            r"|schema\s+(?:change|migration)[^.!?\n]{0,40}\bbreak\b"
-            r"|what\s+(?:could|might|will)\s+(?:this|that)\s+break"
+            r"|schema\s+(?:change|migration)[^.!?\n]{0,40}\b(?:break|explode)\b"
+            r"|what\s+(?:else\s+)?(?:could|might|will|would)\s+(?:this|that)\s+(?:break|explode|blow\s+up)"
+            r"|(?:refactor|migration|schema|change|deploy|api)\b[^.!?\n]{0,40}\b(?:explode|break\s+downstream)\b"
             r"|ripple\s+effect|impact\s+analysis)\b",
             re.IGNORECASE,
         ),
         ("blast-radius", "blast", "radius", "break", "callers", "diff", "ships"),
     ),
-    # Concise prose / de-fluffing
+    # Concise prose / de-fluffing / de-AI writing
     (
         re.compile(
             r"\b(?:marketing\s+fluff|wordy\s+filler|verbose\s+prose|wordy"
-            r"|tighten\s+(?:the\s+)?(?:prose|copy|writing)"
+            r"|(?:tighten|tighter)\s+(?:up\s+)?(?:the\s+)?(?:prose|copy|writing|text|draft)"
             r"|(?:cut|remove|strip)\s+(?:the\s+)?(?:marketing\s+)?fluff"
-            r"|fluffy?\s+(?:copy|prose|writing|text))\b",
+            r"|fluffy?\s+(?:copy|prose|writing|text)"
+            r"|sound(?:s|ing)?\s+like\s+(?:chatgpt|gpt|ai|an?\s+llm|a\s+robot)"
+            r"|ai\s+tells|de-?ai)\b",
             re.IGNORECASE,
         ),
-        ("no-prose", "prose", "concise", "writing", "editing", "prune", "unstructured"),
+        ("pstack-unslop", "no-prose", "prose", "concise", "writing", "editing", "prune", "human"),
     ),
     # Catch-up / what-changed recap
     (
         re.compile(
             r"\b(?:catch\s+(?:me\s+)?up|bring\s+me\s+up\s+to\s+speed"
+            r"|fill\s+me\s+in\s+(?:on\s+)?what\s+(?:changed|happened)"
+            r"|fill\s+me\s+in\b[^.!?\n]{0,40}\b(?:repo|branch|commit|commits|code|project|pr|since|changed|yesterday|waiting|sprint)\b"
             r"|what\s+changed\s+(?:in\s+this|since|recently)"
             r"|recap\s+(?:what|recent)\s+changed?)\b",
             re.IGNORECASE,
@@ -106,10 +113,27 @@ DEV_IDIOM_EXPANSIONS: Tuple[Tuple[re.Pattern[str], Tuple[str, ...]], ...] = (
     # State machine / throwaway prototype
     (
         re.compile(
-            r"\b(?:state\s+machine|state\s+model|throwaway\s+prototype|quick\s+poc)\b",
+            r"\b(?:state\s+machine|state\s+model|throwaway\s+(?:prototype|mockup|ui|app|demo|version)|quick\s+poc)\b",
             re.IGNORECASE,
         ),
         ("prototype", "state", "model", "throwaway"),
+    ),
+    # Security vulnerability / PII / IDOR / SSRF / XSS review
+    (
+        re.compile(
+            r"\b(?:pii|idor|ssrf|xss|csrf|sqli|sql\s+injection|auth\s+bypass|privilege\s+escalation|leaks?\s+pii)\b",
+            re.IGNORECASE,
+        ),
+        ("security", "audit", "owasp", "review", "vulnerability", "injection", "authorization"),
+    ),
+    # Architecture decision / trade-off comparison (ADR / database / stack choice)
+    (
+        re.compile(
+            r"\b(?:choose|choosing|pick|picking|deciding)\s+between\s+[\w.+-]+(?:\s+[\w.+-]+)?\s+and\s+[\w.+-]+\b[^.!?\n]{0,60}\b(?:architecture|stack|db|database|framework|backend|service|postgres|sqlite|mysql|redis|mongo|kafka|queue|orm|api|auth)\b"
+            r"|\b(?:compare|trade-?offs?|pros?\s+and\s+cons)\b[^.!?\n]{0,50}\b(?:architecture|database|sqlite|postgres|framework|approach|design|adr)\b",
+            re.IGNORECASE,
+        ),
+        ("architecture", "adr", "domain", "modeling", "tradeoff", "decision", "design"),
     ),
     # Weekly shipped retro
     (

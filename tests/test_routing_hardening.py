@@ -380,7 +380,8 @@ def test_live_adversarial_traps_and_pool_triggers(tmp_path: Path, monkeypatch) -
         assert "gstack-freeze" not in msg_pr
 
         msg_blog = _call_hook("adv-5", "Help me edit this blog post to remove AI slop prose", None)
-        assert "<taxonomy-shortlist" in msg_blog and "gstack-unfreeze" not in msg_blog and "no-prose" in msg_blog
+        assert "gstack-unfreeze" not in msg_blog and "`unslop`" not in msg_blog
+        assert "pstack-unslop" in msg_blog and "no-prose" in msg_blog
 
         msg_tests = _call_hook("adv-6", "Write unit tests for this service", py_be)
         assert "<taxonomy-shortlist" in msg_tests and "principle-" not in msg_tests and "tdd" in msg_tests

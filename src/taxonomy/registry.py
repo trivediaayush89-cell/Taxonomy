@@ -294,6 +294,12 @@ DEFAULT_OPT_IN_PREFIXES: Tuple[str, ...] = ("principle-",)
 
 _ACTIVE_OPT_IN_CATEGORIES: Set[str] = set(DEFAULT_OPT_IN_CATEGORIES)
 _ACTIVE_OPT_IN_SKILLS: Set[str] = set(DEFAULT_OPT_IN_SKILL_NAMES)
+_OPT_IN_REGISTRY_VERSION: int = 0
+
+
+def get_opt_in_registry_version() -> int:
+    """Return monotonic mutation counter for dynamic opt-in registry updates."""
+    return _OPT_IN_REGISTRY_VERSION
 
 
 def get_opt_in_skills() -> Set[str]:
@@ -303,9 +309,11 @@ def get_opt_in_skills() -> Set[str]:
 
 def register_opt_in_skill(skill_name: str) -> None:
     """Register an additional skill name as opt-in only."""
+    global _OPT_IN_REGISTRY_VERSION
     clean = skill_name.strip().lower()
     if clean:
         _ACTIVE_OPT_IN_SKILLS.add(clean)
+        _OPT_IN_REGISTRY_VERSION += 1
 
 
 def get_opt_in_categories() -> Set[str]:
@@ -315,16 +323,19 @@ def get_opt_in_categories() -> Set[str]:
 
 def register_opt_in_category(category: str) -> None:
     """Register an additional category as opt-in only."""
+    global _OPT_IN_REGISTRY_VERSION
     clean = category.strip().lower()
     if clean:
         _ACTIVE_OPT_IN_CATEGORIES.add(clean)
+        _OPT_IN_REGISTRY_VERSION += 1
 
 
 def reset_opt_in_registry() -> None:
     """Reset the opt-in utility and micro-principle registry to system defaults."""
-    global _ACTIVE_OPT_IN_CATEGORIES, _ACTIVE_OPT_IN_SKILLS
+    global _ACTIVE_OPT_IN_CATEGORIES, _ACTIVE_OPT_IN_SKILLS, _OPT_IN_REGISTRY_VERSION
     _ACTIVE_OPT_IN_CATEGORIES = set(DEFAULT_OPT_IN_CATEGORIES)
     _ACTIVE_OPT_IN_SKILLS = set(DEFAULT_OPT_IN_SKILL_NAMES)
+    _OPT_IN_REGISTRY_VERSION += 1
 
 
 def is_opt_in_skill(skill: Union[str, Any]) -> bool:

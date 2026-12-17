@@ -157,6 +157,13 @@ def cmd_explain(args):
     print(f"Gate Reason:  {result.gate.reason}")
     if phase:
         print(f"Active Phase: {phase}")
+    if getattr(result, "speech_act", None):
+        print(f"Speech Act:   {result.speech_act}")
+    if getattr(result, "p_coding", None) is not None:
+        print(f"P(coding):    {result.p_coding:.3f}")
+    clauses = getattr(result, "decomposed_clauses", None)
+    if clauses:
+        print(f"Decomposed Clauses: {clauses}")
     print(f"Gate Latency: {result.gate.latency_ms:.3f} ms")
 
     # Display active taste profile information
@@ -233,6 +240,14 @@ def cmd_explain(args):
             print(f"  Taste Bias     : {sc.taste_bias:+.2f}{bias_reason}")
             print(f"  Efficacy Bias  : {sc.efficacy_bias:+.2f}")
             print(f"  Final Score    : {sc.final_score:.2f}")
+            if getattr(sc, "calibrated_prob", None) is not None:
+                print(f"  Calibrated P   : {sc.calibrated_prob:.3f}")
+            if getattr(sc, "contrastive_margin", None) is not None:
+                print(f"  Contrastive Margin: {sc.contrastive_margin:+.3f}")
+            if getattr(sc, "stage2_score", None) is not None:
+                print(f"  Stage-2 Score  : {sc.stage2_score:+.3f}")
+            if getattr(sc, "cluster_id", None):
+                print(f"  Cluster ID     : {sc.cluster_id}")
 
     if result.category_scores:
         print("\n=== CATEGORY SCORES ===")
@@ -1976,6 +1991,87 @@ def cmd_daemon(args):
         print(f"Taxonomy Daemon: {status_label} -> {json.dumps(res)}")
 
 
+def cmd_distill(args):
+    """Distill SKILL.md multi-facets, compute auto-clusters, and persist dense semantic vectors."""
+    import json
+    import time
+    from taxonomy.distiller import distill_catalog
+    from taxonomy.semantic_brain import LocalSemanticBrain
+
+    t0 = time.perf_counter()
+    indexer = get_default_indexer(getattr(args, "skills_dir", None))
+    skills = indexer.all_skills
+    distilled = distill_catalog(skills)
+
+    total_pos = sum(len(d.pos_facets) for d in distilled.values())
+    total_neg = sum(len(d.neg_facets) for d in distilled.values())
+    terse_names = sorted(
+        sk.name
+        for sk in skills
+        if getattr(sk, "status", "active") != "deprecated" and len(sk.description or "") < 60
+    )
+
+    brain = LocalSemanticBrain(enable_reranker=False)
+    indexed_ok = brain.ensure_catalog_indexed(
+        skills,
+        allow_large_cold_embed=True,
+        force=bool(getattr(args, "force", False)),
+    )
+    stats = (
+        brain.get_index_stats()
+        if indexed_ok
+        else {
+            "skills_indexed": len(distilled),
+            "pos_facets": total_pos,
+            "neg_facets": total_neg,
+            "clusters": 0,
+            "embed_model": brain.embed_model_id,
+            "rerank_model": None,
+        }
+    )
+    cluster_map = brain.get_cluster_map() if indexed_ok else {}
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    clusters_grouped = {}
+    if cluster_map:
+        for sk_name, cid in sorted(cluster_map.items()):
+            clusters_grouped.setdefault(cid, []).append(sk_name)
+
+    payload = {
+        "skills_distilled": len(distilled),
+        "pos_facets": total_pos,
+        "neg_facets": total_neg,
+        "terse_descriptions": len(terse_names),
+        "enriched": bool(getattr(args, "enrich", False)),
+        "vectors_indexed": bool(indexed_ok),
+        "clusters_count": len(clusters_grouped),
+        "stats": stats,
+        "elapsed_ms": elapsed_ms,
+    }
+    if getattr(args, "clusters", False):
+        payload["clusters"] = clusters_grouped
+    if getattr(args, "enrich", False):
+        payload["terse_skills"] = terse_names
+
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2))
+        return
+
+    print("=== TAXONOMY SKILL DISTILLER (v4) ===")
+    print(f"Skills Distilled : {len(distilled)}")
+    print(f"Positive Facets  : {total_pos} (avg {total_pos / max(1, len(distilled)):.2f}/skill)")
+    print(f"Negative Facets  : {total_neg}")
+    print(f"Dense Vectors    : {'INDEXED' if indexed_ok else 'SKIPPED (optional ONNX deps unavailable)'}")
+    print(f"Semantic Clusters: {len(clusters_grouped)}")
+    if getattr(args, "enrich", False):
+        print(f"Terse Skills (<60 chars enriched via facets): {len(terse_names)}")
+    if getattr(args, "clusters", False) and clusters_grouped:
+        print("\nClusters:")
+        for cid, members in sorted(clusters_grouped.items()):
+            print(f"  {cid} ({len(members)}): {', '.join(members)}")
+    print(f"Completed in {elapsed_ms:.1f} ms")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="taxonomy", description="Skill Taxonomy & Gated Dispatcher")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -2241,6 +2337,18 @@ def main():
         p_dsub.add_argument("--json", action="store_true", help="Output status as JSON")
         p_dsub.set_defaults(func=cmd_daemon)
     p_daemon.set_defaults(func=cmd_daemon)
+
+    # distill
+    p_distill = subparsers.add_parser(
+        "distill",
+        help="Distill multi-facet SKILL.md profiles, auto-clusters, and dense semantic vectors",
+    )
+    p_distill.add_argument("--skills-dir", type=str, default=None, help="Directory containing SKILL.md folders")
+    p_distill.add_argument("--force", action="store_true", help="Force re-distillation and re-embedding of all skills")
+    p_distill.add_argument("--clusters", action="store_true", help="Display auto-generated semantic clusters")
+    p_distill.add_argument("--enrich", action="store_true", help="Highlight ultra-terse skills and facet coverage")
+    p_distill.add_argument("--json", action="store_true", help="Output distillation results in JSON format")
+    p_distill.set_defaults(func=cmd_distill)
 
     args = parser.parse_args()
     args.func(args)

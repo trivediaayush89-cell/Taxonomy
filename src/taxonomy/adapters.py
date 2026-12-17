@@ -461,6 +461,7 @@ def build_antigravity_hook_context(
     max_shortlist_bytes: int = 1400,
     suppress_body_skills: Optional[set[str]] = None,
     preloaded_bodies: Optional[Dict[str, str]] = None,
+    cluster_map: Optional[Dict[str, str]] = None,
 ) -> str:
     """Build confidence-aware, byte-bounded progressive disclosure instructions for Antigravity hooks."""
     if result.shadow_mode or result.abstained:
@@ -488,7 +489,12 @@ def build_antigravity_hook_context(
             return ""
 
         from taxonomy.semantic_brain import deduplicate_siblings
-        ordered_names = deduplicate_siblings([c.name for c in raw_pool], limit=max_shortlist_items, max_per_cluster=2)
+        ordered_names = deduplicate_siblings(
+            [c.name for c in raw_pool],
+            limit=max_shortlist_items,
+            max_per_cluster=2,
+            cluster_map=cluster_map,
+        )
         by_name = {c.name: c for c in raw_pool}
         pool = [by_name[n] for n in ordered_names if n in by_name]
 
@@ -613,6 +619,7 @@ class AntigravityHookAdapter(BaseAgentAdapter):
         fallback_candidates: Optional[List[SkillMetadata]] = None,
         shortlist_candidates: Optional[List[SkillMetadata]] = None,
         suppress_body_skills: Optional[set[str]] = None,
+        cluster_map: Optional[Dict[str, str]] = None,
     ) -> AdapterPayload:
         bodies: Dict[str, str] = {}
         context = build_antigravity_hook_context(
@@ -621,6 +628,7 @@ class AntigravityHookAdapter(BaseAgentAdapter):
             shortlist_candidates=shortlist_candidates,
             suppress_body_skills=suppress_body_skills,
             preloaded_bodies=bodies,
+            cluster_map=cluster_map,
         )
         selected_names = [s.name for s in result.selected_skills]
 

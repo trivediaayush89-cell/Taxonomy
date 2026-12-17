@@ -8,8 +8,8 @@ Designed to manage **100+ to 5,000+ skills** without context window bloat, LLM r
 
 ## Key Highlights
 
-- **Pragmatic Speech-Act Gate (< 0.05 ms) + Soft BM25F Rescue**: Separates genuine imperative engineering briefs from casual greetings, meta/status questions, paraphrased conceptual explanations, native IDE slash commands (`/btw`, `/plan`, `/goal`, `/schedule`, `/teamwork`, `/boost`, `/learn`), prompt negations (`"don't write tests yet"`), and single-line typo fixes before touching any index. Unmatched prompts that clear all vetoes pass through a catalog-driven Soft BM25F + Hybrid Semantic Rescue Gate with `exact_name_boost` protection for common single-word English skill names.
-- **Hybrid BM25F + Local CPU ONNX Semantic Brain (Zero Cloud Cost)**: Combines 2-letter-token-aware BM25F retrieval (`ui`, `ux`, `db`, `ci`, `qa`, `go`, `ai`, `ts`, `pr`), phrase-isolated voice triggers, and engineering-safe lemmatization with optional persistent local ONNX bi-encoder retrieval (`BAAI/bge-small-en-v1.5` SQLite vector cache + Distilled Skill Semantic Profiles) fused via Reciprocal Rank Fusion and Stage-2 quantized ONNX cross-encoder reranking (`ms-marco-MiniLM-L-6-v2`).
+- **Pragmatic Speech-Act & Neural Triage Gate (< 0.05 ms fast-path)**: Separates genuine imperative engineering briefs from casual greetings, meta/status/prompting questions, conceptual Q&A, read-only walkthrough deferrals, native IDE slash commands (`/btw`, `/plan`, `/goal`, `/schedule`, `/teamwork`, `/boost`, `/learn`), and negated directives before touching heavy indexes, combining pure-numpy linear neural heads over query embeddings with borderline ONNX NLI verification (`Xenova/nli-deberta-v3-xsmall`).
+- **Hybrid BM25F + Local CPU ONNX Semantic Brain v2 (Zero Cloud Cost)**: Combines 2-letter-token-aware BM25F retrieval (`ui`, `ux`, `db`, `ci`, `qa`, `go`, `ai`, `ts`, `pr`), phrase-isolated voice triggers, and engineering-safe lemmatization with universal multi-facet `SKILL.md` distillation (`taxonomy distill`), pure-numpy hierarchical auto-clustering scaling to 500–2,000+ skills, `BAAI/bge-small-en-v1.5` multi-facet contrastive SQLite v4 vector retrieval, batched multi-intent clause decomposition, Stage-2 quantized ONNX cross-encoder reranking (`jinaai/jina-reranker-v1-turbo-en` with MiniLM fallback), and a calibrated meta-scorer.
 - **Zero LLM Routing Tokens**: Deterministic routing consumes 0 LLM tokens (\$0.00). Including selected Level-3 bodies plus up to 3 Level-2 runner-up recovery cards, live benchmarks show **72.62% token savings vs. Progressive Discovery** across the 163-prompt dataset (**63.90%** on routed-only prompts) and **93.28% vs. Naive full-catalog injection**.
 - **Zero Drift (Single Source of Truth)**: Auto-indexes category, tags, requirements, and conflict metadata directly from `SKILL.md` YAML frontmatter. No hand-maintained JSON registries to fall out of sync.
 - **$O(1)$ In-Memory Cache with Composite Manifest Invalidation**: Fast disk scans check file modification times before reading, with composite manifest tokens detecting edits inside monorepo packages.
@@ -223,15 +223,16 @@ User Prompt
                                  [Tier 2/3: Route]
                                           │
                                           ▼
-┌───────────────────────────────────────────────────────────────────────────┐
-│ SkillResolver Core + Optional Warm Local Semantic Brain                   │
-│ - Stage 1: BM25F + Persistent ONNX BGE-Small Dense RRF Fusion             │
-│ - Stage 2: Quantized ONNX MiniLM Cross-Encoder Reranking (Ambiguous Ties) │
-│ - Single-Authority Visual Mutex & Sibling-Cluster Shortlist Diversity     │
-│ - Monorepo Fingerprint (iOS/CI/GBrain/Web3/Frontend) & Soft Suppression   │
-│ - DAG Kahn's Algorithm Topological Sorting & Cycle Detection              │
-│ - Hierarchical Taste Profiles, Bayesian Efficacy & Online Preferences     │
-└─────────────────────────────────────┬─────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────┐
+│ SkillResolver Core + Optional Warm Local Semantic Brain v2                 │
+│ - Triage: Neural Speech-Act Linear Heads + Borderline ONNX DeBERTa NLI     │
+│ - Stage 1: BM25F + Multi-Facet Contrastive BGE-Small RRF + Auto-Clusters   │
+│ - Stage 2: Quantized ONNX Jina-Reranker-v1-Turbo (MiniLM Fallback) + Calib │
+│ - Multi-Intent Clause Decomposition & Sibling-Cluster Shortlist Diversity  │
+│ - Monorepo Fingerprint (iOS/CI/GBrain/Web3/Frontend) & Soft Suppression    │
+│ - DAG Kahn's Algorithm Topological Sorting & Cycle Detection               │
+│ - Taste Profiles, Bayesian Efficacy & Decayed Online Bradley-Terry Prefs   │
+└─────────────────────────────────────┬──────────────────────────────────────┘
                                       │
                                       ▼
                      Ranked Pod (1–3 Skills; up to 5 at 100+ skills)
@@ -279,7 +280,7 @@ Evaluated hermetically across **163 author-constructed labeled prompts** (**113*
 
 ## Registered CLI Subcommands
 
-The CLI registers **19 subcommands** (18 core commands plus the `workbench` alias for `ui`) under `taxonomy`:
+The CLI registers **20 subcommands** (19 core commands plus the `workbench` alias for `ui`) under `taxonomy`:
 
 | Subcommand | Description |
 | :--- | :--- |
@@ -301,13 +302,14 @@ The CLI registers **19 subcommands** (18 core commands plus the `workbench` alia
 | `ui` | Launch the local web workbench dark-mode dashboard |
 | `workbench` | Official alias for `ui`: launch the local web workbench dashboard |
 | `daemon` | Manage the persistent warm loopback daemon (`start`, `stop`, `status`, `serve`) for low-latency hook dispatch |
+| `distill` | Distill multi-facet `SKILL.md` profiles, auto-clusters, and dense semantic vectors |
 | `benchmark` | Run strict and lenient accuracy, MRR, and Level-2-inclusive token savings benchmark |
 
 ---
 
 ## Test Suite
 
-Run the full evaluation suite across all **286** checks (**277** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, pragmatics, semantic-brain, hardening, soft-rescue, and scale tests plus **9** live stack, 105-prompt unseen stress-eval, and warm-daemon checks):
+Run the full evaluation suite across all **293** checks (**278** hermetic unit, security, trust-pinning, multiprocess locking, DAG, telemetry, adapter, docs-drift, pragmatics, semantic-brain, hardening, soft-rescue, and scale tests plus **15** live stack, 105-prompt unseen stress-eval, 150-prompt locked blind-eval, 500-skill scale, and warm-daemon checks):
 
 ```bash
 pytest -v

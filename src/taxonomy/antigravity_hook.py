@@ -159,6 +159,7 @@ def run_hook(
         prompt=prompt,
         prefers=[],
         state_path=state_path,
+        workspace_root=workspace,
     )
     if prag_fast.should_veto and not merged_prefers and not prag_fast.directive.explicit_skill_slashes:
         return "{}"
@@ -281,6 +282,12 @@ def run_hook(
                     break
 
     suppress_body_skills = set(recently_injected) - set(slash_prefers)
+    cluster_map = None
+    if resolver and getattr(resolver, "semantic_provider", None) is not None and hasattr(resolver.semantic_provider, "get_cluster_map"):
+        try:
+            cluster_map = resolver.semantic_provider.get_cluster_map()
+        except Exception:
+            cluster_map = None
     adapter = get_adapter("antigravity-hook")
     adapter_payload = adapter.build_payload(
         result,
@@ -288,6 +295,7 @@ def run_hook(
         fallback_candidates=fallbacks,
         shortlist_candidates=shortlist_candidates,
         suppress_body_skills=suppress_body_skills,
+        cluster_map=cluster_map,
     )
 
     if conv_id and not result.shadow_mode:

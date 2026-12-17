@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import os
+
+# Prevent OpenBLAS/MKL CPU thread spin-locking on small matrix ops in daemon workers
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
 import argparse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import logging
-import os
 from pathlib import Path
 import signal
 import subprocess
@@ -83,6 +89,9 @@ def _warm_runtime() -> Dict[str, Any]:
     indexer = _hook_mod._GLOBAL_INDEXER
     brain_ready = False
     reranker_ready = False
+    nli_ready = False
+    facets_count = 0
+    clusters_count = 0
 
     if resolver and resolver.semantic_provider is not None and indexer is not None:
         brain = resolver.semantic_provider
@@ -95,13 +104,29 @@ def _warm_runtime() -> Dict[str, Any]:
                     )
                 )
                 reranker_ready = brain._get_reranker() is not None
+                stats = brain.get_index_stats() if hasattr(brain, "get_index_stats") else {}
+                facets_count = int(stats.get("pos_facets", 0)) + int(stats.get("neg_facets", 0))
+                clusters_count = int(stats.get("clusters", 0))
             except Exception as exc:
                 logger.debug(f"Semantic brain warmup warning: {exc}")
 
+    if resolver is not None and getattr(resolver, "_neural_triage", None) is None:
+        try:
+            from taxonomy.neural_triage import NeuralTriageEngine
+            resolver._neural_triage = NeuralTriageEngine()
+            if resolver._neural_triage.nli is not None:
+                nli_ready = bool(resolver._neural_triage.nli.is_available())
+        except Exception as exc:
+            logger.debug(f"Neural triage warmup warning: {exc}")
+
     return {
+        "brain_version": "v2",
         "skills": len(indexer.all_skills) if indexer else 0,
         "semantic_brain": brain_ready,
         "reranker": reranker_ready,
+        "nli_verifier": nli_ready,
+        "facets": facets_count,
+        "clusters": clusters_count,
         "warmup_ms": round((time.perf_counter() - t0) * 1000, 1),
     }
 
@@ -169,9 +194,13 @@ def create_daemon_server(
                 status_payload = {
                     "ok": True,
                     "pid": os.getpid(),
+                    "brain_version": warm_stats.get("brain_version", "v2"),
                     "skills": len(idx.all_skills) if idx else warm_stats.get("skills", 0),
                     "semantic_brain": warm_stats.get("semantic_brain", False),
                     "reranker": warm_stats.get("reranker", False),
+                    "nli_verifier": warm_stats.get("nli_verifier", False),
+                    "facets": warm_stats.get("facets", 0),
+                    "clusters": warm_stats.get("clusters", 0),
                     "warmup_ms": warm_stats.get("warmup_ms", 0.0),
                     "uptime_s": round(time.time() - started_at, 2),
                 }

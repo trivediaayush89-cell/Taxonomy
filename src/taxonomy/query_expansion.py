@@ -130,6 +130,7 @@ DEV_IDIOM_EXPANSIONS: Tuple[Tuple[re.Pattern[str], Tuple[str, ...]], ...] = (
     (
         re.compile(
             r"\b(?:choose|choosing|pick|picking|deciding)\s+between\s+[\w.+-]+(?:\s+[\w.+-]+)?\s+and\s+[\w.+-]+\b[^.!?\n]{0,60}\b(?:architecture|stack|db|database|framework|backend|service|postgres|sqlite|mysql|redis|mongo|kafka|queue|orm|api|auth)\b"
+            r"|\bshould\s+we\s+(?:use|pick|choose|go\s+with)\s+[\w.+-]+\s+or\s+[\w.+-]+\b[^.!?\n]{0,70}\b(?:architecture|stack|db|database|caching|cache|session|storage|messaging|streaming|queue|broker|backend|service|app|multi[\s-]region|cloud|deployment|api|auth|search)\b"
             r"|\b(?:compare|trade-?offs?|pros?\s+and\s+cons)\b[^.!?\n]{0,50}\b(?:architecture|database|sqlite|postgres|framework|approach|design|adr)\b",
             re.IGNORECASE,
         ),
@@ -166,6 +167,15 @@ DEV_IDIOM_EXPANSIONS: Tuple[Tuple[re.Pattern[str], Tuple[str, ...]], ...] = (
             re.IGNORECASE,
         ),
         ("unslop", "cleanup", "slop"),
+    ),
+    # Unit / integration / regression test authoring
+    (
+        re.compile(
+            r"\b(?:unit|integration|regression)\s+tests?\b"
+            r"|\b(?:write|add)\s+(?:[a-z]+\s+){0,2}tests?\b",
+            re.IGNORECASE,
+        ),
+        ("tdd", "testing", "test-first"),
     ),
 )
 

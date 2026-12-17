@@ -83,14 +83,14 @@ DOMAIN_PATTERNS = [
     re.compile(r"\b(?:navbar|hamburger menu|tailwind|wcag|accessible|accessibility|dark-mode|design system|design tokens|micro-interactions)\b", re.I),
     re.compile(r"\b(?:whiteboard canvas|fluid animations|visual styling|widget|interactive html|generative ui|card-widget|font pairings)\b", re.I),
     re.compile(r"\b(?:dashboard|saas\s+(?:dashboard|app|ui|interface|application|settings|landing)|admin settings|web-app|web app|onboarding|product-ui|documentation\s+(?:site|website|page|pages|generator)|api documentation|blog\s+(?:post|layout|site|website|template|writing|prose))\b", re.I),
-    re.compile(r"\b(?:unslop|vibecoded|vibe-coded|ai-slop|generic-ui|restyle|redesign|isolated-component|single-component|(?:throwaway|ui|state(?:\s+machine)?|clickable|interactive|fast)\s+prototype)\b", re.I),
-    re.compile(r"\b(?:animations?|animate|framer-motion|prefers-reduced-motion|(?:ui|page|css|keyframe|smooth)\s+transitions?|transition\s+choreography|(?:ui|spring|fluid)\s+motion|motion\s+design|easing|spring\s+(?:physics|animations?|motion|choreography|boot|framework)|cubic-bezier)\b", re.I),
+    re.compile(r"\b(?:vibecoded|vibe-coded|ai-slop|generic-ui|restyle|redesign|isolated-component|single-component|(?:throwaway|ui|state(?:\s+machine)?|clickable|interactive|fast)\s+prototype)\b", re.I),
+    re.compile(r"\b(?:framer-motion|prefers-reduced-motion|(?:ui|page|css|keyframe|smooth)\s+transitions?|transition\s+choreography|(?:ui|spring|fluid)\s+motion|motion\s+design|easing|spring\s+(?:physics|animations?|motion|choreography|boot|framework)|cubic-bezier)\b", re.I),
     # Architecture & Orchestration & GitHub OSS
     re.compile(r"\b(?:microservice|microservices|scaffold|refactor|monolith|monolithic|architecture|architectural|full-stack|system\s+design)\b", re.I),
     re.compile(r"\b(?:courtroom|jury|adversarial|verdict|cross-examination)\b", re.I),
     re.compile(r"\b(?:github|pull request|pull-request|triage\s+(?:issues?|prs?|bugs?|tickets?)|(?:github|jira|linear)\s+issues?|issue\s+tracker)\b", re.I),
     # Platform, Automation, Plugins & Customization
-    re.compile(r"\b(?:cron|scheduled task|recurring task|automation|automate|cron job)\b", re.I),
+    re.compile(r"\b(?:cron|scheduled task|recurring task|cron job)\b", re.I),
     re.compile(r"\b(?:install plugin|marketplace plugin|mcp server|customization|skill-creator|find-skills)\b", re.I),
     # CLI, Systems, Parsers, Compilers & Pipelines (ISS-12)
     re.compile(r"\b(?:cli|parser|lexer|compiler|interpreter|sdk|daemon|middleware|pipeline|worker|queue|subprocess|threading|multiprocessing|(?:background|worker)\s+jobs?)\b", re.I),
@@ -101,9 +101,9 @@ DOMAIN_PATTERNS = [
     # Stack & Engineering Workflow Triggers (gstack, astack, pstack, mstack)
     re.compile(
         r"\b(?:gstack|pstack|mstack|astack|poteto|poteto-mode|karpathy|autoresearch|"
-        r"grill-me|grill me|office-hours|office hours|tdd|test-driven|domain modeling|"
-        r"blast radius|code review|pre-landing|wayfinder|handoff|"
-        r"(?:team|weekly|sprint|coding)\s+retro|retrospective|diagnose\s+(?:this|the|a)?\s*(?:bug|crash|error|failure|deadlock|leak|regression|latency)|statechart|ship pr|ship this|gstack-ship)\b",
+        r"grill-me|grill me|office-hours|office hours|test-driven|domain modeling|"
+        r"blast radius|code review|pre-landing|"
+        r"(?:team|weekly|sprint|coding)\s+retro|retrospective|diagnose\s+(?:this|the|a)?\s*(?:bug|crash|error|failure|deadlock|leak|regression|latency)|ship pr|ship this|gstack-ship)\b",
         re.I,
     ),
     # Explicit leading/inline /skill invocation (excluding native commands & paths) and natural-language pool triggers
@@ -122,6 +122,12 @@ DOMAIN_PATTERNS = [
     ),
 ]
 
+# Bare polysemous words shared with non-coding domains (marked ambiguous for Neural Triage / NLI)
+_AMBIGUOUS_DOMAIN_PATTERN = re.compile(
+    r"\b(?:unslop|slop|animate|animations?|automation|wayfinder|handoff|statechart|tdd)\b",
+    re.I,
+)
+
 # Single pre-compiled alternation matching DOMAIN_PATTERNS in one pass (keeps 2048-char gating sub-millisecond)
 _COMBINED_DOMAIN_PATTERN = re.compile(
     "|".join(f"(?:{p.pattern})" for p in DOMAIN_PATTERNS),
@@ -132,6 +138,10 @@ _COMBINED_DOMAIN_PATTERN = re.compile(
 STRONG_ENGINEERING_VERBS = frozenset({
     "scaffold", "refactor", "architect", "audit", "optimize", "profile",
     "automate", "containerize", "provision", "benchmark", "triage",
+})
+
+AMBIGUOUS_ENGINEERING_VERBS = frozenset({
+    "architect", "automate", "triage", "profile", "benchmark",
 })
 
 # Contextual engineering action verbs that trigger routing when paired with technical context (ISS-12)
@@ -265,11 +275,14 @@ class CompoundGate:
 
         # 6. Domain Engineering Pattern match (Tier 2 or 3)
         matched_domain = bool(_COMBINED_DOMAIN_PATTERN.search(eval_text))
+        matched_ambiguous_domain = (not matched_domain) and bool(_AMBIGUOUS_DOMAIN_PATTERN.search(eval_text))
 
         # Check action verbs and technical context tokens (ISS-12: preserving 2-letter tokens like 'ui', 'db', 'qa', 'go')
         raw_tokens = re.findall(r"\b[a-z0-9_.-]{2,30}\b", lower)
         words = {t for t in raw_tokens if len(t) >= 3 or t in TECH_2LETTER_TOKENS}
-        has_strong_action = bool(words.intersection(STRONG_ENGINEERING_VERBS))
+        strong_hits = words.intersection(STRONG_ENGINEERING_VERBS)
+        has_strong_action = bool(strong_hits)
+        has_clear_strong_action = bool(strong_hits - AMBIGUOUS_ENGINEERING_VERBS)
         has_contextual_action = bool(words.intersection(CONTEXTUAL_ACTION_VERBS))
         has_heavy_action = has_strong_action or has_contextual_action
 
@@ -302,13 +315,22 @@ class CompoundGate:
                 latency_ms=elapsed
             )
 
+        if matched_ambiguous_domain:
+            elapsed = (time.perf_counter() - start_time) * 1000
+            return GateResult(
+                should_route=True,
+                tier=2,
+                reason="ambiguous_domain_match (tier 2)",
+                latency_ms=elapsed,
+            )
+
         if has_strong_action:
             # Unambiguous engineering verb present even without explicit domain noun
             elapsed = (time.perf_counter() - start_time) * 1000
             return GateResult(
                 should_route=True,
                 tier=2,
-                reason="action_verb_match (tier 2)",
+                reason="action_verb_match (tier 2)" if has_clear_strong_action else "ambiguous_domain_match (tier 2)",
                 latency_ms=elapsed
             )
 

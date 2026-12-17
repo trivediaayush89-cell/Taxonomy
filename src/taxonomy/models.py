@@ -110,9 +110,13 @@ class SkillScore:
     efficacy_bias: float = 0.0
     final_score: float = 0.0
     selection_source: str = "lexical"  # "lexical", "hybrid", "semantic", "rerank", "triad", "prereq", "taste"
+    calibrated_prob: Optional[float] = None
+    contrastive_margin: Optional[float] = None
+    cluster_id: Optional[str] = None
+    stage2_score: Optional[float] = None
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "skill_name": self.skill_name,
             "base_score": round(self.base_score, 2),
             "taste_bias": round(self.taste_bias, 2),
@@ -120,6 +124,15 @@ class SkillScore:
             "final_score": round(self.final_score, 2),
             "selection_source": self.selection_source,
         }
+        if self.calibrated_prob is not None:
+            out["calibrated_prob"] = round(self.calibrated_prob, 4)
+        if self.contrastive_margin is not None:
+            out["contrastive_margin"] = round(self.contrastive_margin, 4)
+        if self.cluster_id is not None:
+            out["cluster_id"] = self.cluster_id
+        if self.stage2_score is not None:
+            out["stage2_score"] = round(self.stage2_score, 3)
+        return out
 
 
 @dataclass
@@ -143,9 +156,12 @@ class ResolutionResult:
     shadow_mode: bool = False  # Non-disruptive evaluation mode
     shadow_skills: List[SkillMetadata] = field(default_factory=list)  # Predicted skills in shadow mode
     primary_skill: Optional[str] = None  # Highest-ranked primary lead skill pre-DAG reordering
+    speech_act: Optional[str] = None
+    p_coding: Optional[float] = None
+    decomposed_clauses: List[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "gate": self.gate.to_dict(),
             "selected_skills": [s.to_dict() for s in self.selected_skills],
             "category_scores": {k: round(v, 2) for k, v in self.category_scores.items()},
@@ -166,6 +182,13 @@ class ResolutionResult:
             "shadow_skills": [s.to_dict() for s in self.shadow_skills],
             "primary_skill": self.primary_skill,
         }
+        if self.speech_act is not None:
+            out["speech_act"] = self.speech_act
+        if self.p_coding is not None:
+            out["p_coding"] = round(self.p_coding, 4)
+        if self.decomposed_clauses:
+            out["decomposed_clauses"] = list(self.decomposed_clauses)
+        return out
 
 
 # Alias for spec conformity

@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
 import tempfile
 import threading
 import time
@@ -22,17 +23,29 @@ logger = logging.getLogger("taxonomy.session_memory")
 DEFAULT_DEDUP_TTL_SECONDS = 180.0
 DEFAULT_REINJECT_SUPPRESS_SECONDS = 180.0
 _MAX_STATE_ENTRIES = 100
+_GIT_STATUS_TTL_SECONDS = 5.0
 
 _FOLLOWUP_TRIGGER_RE = re.compile(
     r"^\s*(?:#?\d+"
-    r"|(?:now|also|next|then)\s+(?:check|do|fix|run|audit|review|update|test|try|apply)\b"
+    r"|(?:now|also|next|then)\s+(?:check|do|fix|run|audit|review|update|test|try|apply|cover)\b"
     r"|(?:keep\s+going|continue|go\s+ahead|do\s+(?:the\s+)?same|apply\s+(?:that|this)|"
     r"fix\s+#?\d+|pick\s+#?\d+|use\s+#?\d+|option\s+#?\d+|the\s+other\s+one))\b",
+    re.IGNORECASE,
+)
+_IMPLICIT_FOLLOWUP_RE = re.compile(
+    r"\b(?:looks\s+wrong|try\s+again|still\s+failing|still\s+broken|not\s+quite|"
+    r"try\s+another\s+approach|same\s+thing\s+for|cover\s+the\s+edge\s+case|"
+    r"we\s+talked\s+about|earlier\s+bug|that\s+failed)\b",
     re.IGNORECASE,
 )
 _NUMBERED_PICK_RE = re.compile(r"#\s*(\d+)|\b(?:option|pick|use|try|choose)\s+(\d+)\b", re.IGNORECASE)
 _EXPLICIT_SKILL_PATH_RE = re.compile(r"[/\\]([a-zA-Z0-9_.:-]+)[/\\]SKILL\.md$", re.IGNORECASE)
 _TEST_CMD_RE = re.compile(r"\b(?:pytest|unittest|npm\s+test|vitest|jest|cargo\s+test|forge\s+test|go\s+test|ruff|mypy|tsc)\b", re.IGNORECASE)
+_GENERIC_CMD_FAILURE_RE = re.compile(
+    r"(?:traceback\s+\(most\s+recent|assertionerror|modulenotfounderror|syntaxerror|typeerror|"
+    r"runtimeerror|\bexception:|\bfatal\b|\bpanic:|\bfailed\b|\berror:|exit\s+code\s+[1-9]|non-zero)",
+    re.IGNORECASE,
+)
 
 
 def _is_async_persist() -> bool:
@@ -44,7 +57,61 @@ def is_followup_prompt(prompt: str) -> bool:
     s = (prompt or "").strip()
     if not s or len(s) > 180:
         return False
-    return bool(_FOLLOWUP_TRIGGER_RE.match(s) or _NUMBERED_PICK_RE.search(s))
+    return bool(
+        _FOLLOWUP_TRIGGER_RE.match(s)
+        or _NUMBERED_PICK_RE.search(s)
+        or (len(s) <= 140 and _IMPLICIT_FOLLOWUP_RE.search(s))
+    )
+
+
+_GIT_STATUS_LOCK = threading.Lock()
+_GIT_STATUS_CACHE: Dict[str, Tuple[float, List[str]]] = {}
+
+
+def get_workspace_git_modified_files(
+    workspace: Optional[Path | str],
+    ttl_seconds: float = _GIT_STATUS_TTL_SECONDS,
+) -> List[str]:
+    """Return up to 8 modified paths from git status --porcelain (5s TTL cached, fail-open)."""
+    if not workspace:
+        return []
+    if os.getenv("PYTEST_CURRENT_TEST") and os.getenv("TAXONOMY_ENABLE_GIT_GROUNDING", "").strip().lower() not in {"1", "true", "yes"}:
+        return []
+    ws_path = Path(workspace)
+    if not ws_path.is_dir():
+        return []
+    key = str(ws_path.resolve(strict=False))
+    now = time.monotonic()
+    with _GIT_STATUS_LOCK:
+        cached = _GIT_STATUS_CACHE.get(key)
+        if cached is not None and (now - cached[0]) <= ttl_seconds:
+            return list(cached[1])
+    files: List[str] = []
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(ws_path),
+            capture_output=True,
+            text=True,
+            timeout=0.3,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            for raw_ln in proc.stdout.splitlines():
+                if len(raw_ln) >= 4:
+                    rel = raw_ln[3:].strip().strip('"')
+                    if " -> " in rel:
+                        rel = rel.split(" -> ", 1)[1].strip().strip('"')
+                    if rel and rel not in files:
+                        files.append(rel)
+                    if len(files) >= 8:
+                        break
+    except Exception:
+        files = []
+    with _GIT_STATUS_LOCK:
+        if len(_GIT_STATUS_CACHE) >= 32:
+            _GIT_STATUS_CACHE.clear()
+        _GIT_STATUS_CACHE[key] = (now, list(files))
+    return files
 
 
 def get_hook_state_path() -> Path:
@@ -213,18 +280,20 @@ def augment_followup_prompt(
     prompt: str,
     prefers: List[str],
     state_path: Optional[Path] = None,
+    workspace_root: Optional[Path | str] = None,
 ) -> Tuple[str, List[str], Optional[List[str]], Optional[str], Set[str]]:
-    """Ground short conversational follow-ups with recent active skills, files, and errors.
+    """Ground short conversational follow-ups with recent active skills, files, git status, and errors.
 
     Returns:
         (effective_prompt, updated_prefers, extra_touched_files, extra_error_text, recently_injected_skills)
     """
+    git_files = get_workspace_git_modified_files(workspace_root)
     if not conv_id:
-        return prompt, list(prefers), None, None, set()
+        return prompt, list(prefers), (git_files or None), None, set()
 
     ctx = get_conversation_context(conv_id, state_path=state_path)
     if not ctx:
-        return prompt, list(prefers), None, None, set()
+        return prompt, list(prefers), (git_files or None), None, set()
 
     now = time.time()
     injected_map = ctx.get("injected_skills_ts", {})
@@ -237,7 +306,12 @@ def augment_followup_prompt(
     updated_prefers = list(prefers)
     last_shortlist = ctx.get("last_shortlist") or []
     active_skills = ctx.get("active_skills") or []
-    recent_files = [str(f) for f in (ctx.get("recent_files") or []) if f]
+    recent_files: List[str] = []
+    for f in [*(ctx.get("recent_files") or []), *git_files]:
+        s_f = str(f).strip()
+        if s_f and s_f not in recent_files:
+            recent_files.append(s_f)
+    recent_files = recent_files[-8:]
     recent_error = ctx.get("recent_error_text") or None
     recent_intents = ctx.get("recent_intents") or []
 
@@ -251,13 +325,21 @@ def augment_followup_prompt(
             if picked not in updated_prefers:
                 updated_prefers.append(picked)
 
-    # Check anaphoric continuation ("now check auth.py too", "keep going", etc.)
+    # Check explicit or implicit iterative follow-up ("now check auth.py too", "looks wrong, try again", etc.)
+    stripped_p = prompt.strip()
+    is_explicit_fu = len(stripped_p) <= 180 and bool(_FOLLOWUP_TRIGGER_RE.match(stripped_p))
+    is_implicit_fu = len(stripped_p) <= 140 and bool(_IMPLICIT_FOLLOWUP_RE.search(stripped_p))
     effective_prompt = prompt
-    if len(prompt.strip()) <= 180 and _FOLLOWUP_TRIGGER_RE.match(prompt.strip()):
+    if is_explicit_fu or is_implicit_fu:
         if active_skills and not updated_prefers:
             updated_prefers.extend(str(s) for s in active_skills[:2] if str(s) not in updated_prefers)
+        ctx_parts: List[str] = []
         if recent_intents:
-            effective_prompt = f"{prompt} (context: {recent_intents[-1][:140]})"
+            ctx_parts.append(str(recent_intents[-1])[:140])
+        if is_implicit_fu and recent_error:
+            ctx_parts.append(str(recent_error)[:140])
+        if ctx_parts:
+            effective_prompt = f"{prompt} (context: {' | '.join(ctx_parts)})"
 
     return (
         effective_prompt,
@@ -328,41 +410,31 @@ def log_online_preference_triplet(
     chosen_skill: str,
     skipped_skills: List[str],
     db_path: Optional[Path] = None,
+    shortlist_order: Optional[List[str]] = None,
 ) -> None:
-    """Store `(prompt, chosen_skill, skipped_skills)` triplet in SQLite when user/LLM reads a shortlisted SKILL.md."""
+    """Store `(prompt, chosen_skill, skipped_skills)` triplet & update Bradley-Terry + residual centroids."""
     if not chosen_skill:
         return
     target = db_path or _online_pref_db_path()
+    prompt_vec = None
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(target), timeout=2.0)
-        with conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS online_preferences (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    ts REAL NOT NULL,
-                    conversation_id TEXT,
-                    prompt TEXT NOT NULL,
-                    chosen_skill TEXT NOT NULL,
-                    skipped_skills TEXT NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
-                INSERT INTO online_preferences (ts, conversation_id, prompt, chosen_skill, skipped_skills)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    time.time(),
-                    conv_id,
-                    prompt[:500],
-                    chosen_skill,
-                    json.dumps(skipped_skills),
-                ),
-            )
-        conn.close()
+        if prompt:
+            from taxonomy.semantic_brain import _GLOBAL_BRAIN
+            if _GLOBAL_BRAIN is not None:
+                prompt_vec = _GLOBAL_BRAIN._query_vec_cache.get(prompt[:900])
+    except Exception:
+        prompt_vec = None
+
+    try:
+        from taxonomy.online_learning import OnlinePreferenceEngine
+        OnlinePreferenceEngine(db_path=target).record_adoption_update(
+            conv_id=conv_id,
+            prompt=prompt,
+            chosen_skill=chosen_skill,
+            skipped_skills=skipped_skills,
+            shortlist_order=shortlist_order,
+            prompt_vec=prompt_vec,
+        )
     except Exception as exc:
         logger.debug(f"Online preference log skipped: {exc}")
 
@@ -384,12 +456,35 @@ def handle_post_tool_use(
     if not isinstance(tool_input, dict):
         tool_input = {}
 
-    tool_output = payload.get("toolOutput") or payload.get("tool_output") or payload.get("result") or ""
-    if not isinstance(tool_output, str):
-        try:
-            tool_output = json.dumps(tool_output)
-        except Exception:
-            tool_output = str(tool_output)
+    raw_resp = (
+        payload.get("toolOutput")
+        or payload.get("tool_output")
+        or payload.get("toolResponse")
+        or payload.get("tool_response")
+        or payload.get("result")
+        or ""
+    )
+    exit_code = payload.get("exitCode", payload.get("exit_code"))
+    is_err = bool(payload.get("isError") or payload.get("is_error"))
+    if isinstance(raw_resp, dict):
+        if exit_code is None:
+            exit_code = raw_resp.get("exitCode", raw_resp.get("exit_code"))
+        is_err = is_err or bool(raw_resp.get("isError") or raw_resp.get("is_error"))
+        extracted = (
+            raw_resp.get("output")
+            or raw_resp.get("stderr")
+            or raw_resp.get("stdout")
+            or raw_resp.get("error")
+        )
+        if extracted is not None:
+            tool_output = str(extracted)
+        else:
+            try:
+                tool_output = json.dumps(raw_resp)
+            except Exception:
+                tool_output = str(raw_resp)
+    else:
+        tool_output = raw_resp if isinstance(raw_resp, str) else str(raw_resp)
 
     actions: List[str] = []
     path_arg = str(
@@ -444,6 +539,7 @@ def handle_post_tool_use(
                     chosen_skill=matched_skill,
                     skipped_skills=skipped,
                     db_path=pref_db_path,
+                    shortlist_order=shortlist,
                 )
                 actions.append(f"recorded_shortlist_adoption:{matched_skill}")
 
@@ -492,24 +588,39 @@ def handle_post_tool_use(
                 _save_state_file(sp, state)
             actions.append("tracked_touched_file")
 
-    # 3. Track command test outcomes for follow-ups & Stop verification
+    # 3. Track command test outcomes and generic shell failure errors for follow-ups & Stop verification
     cmd_str = str(tool_input.get("CommandLine") or tool_input.get("command") or "")
-    if ("run" in tool_name or "command" in tool_name or "bash" in tool_name) and cmd_str and conv_id:
-        if _TEST_CMD_RE.search(cmd_str):
-            low_out = tool_output.lower()
-            failed = any(tok in low_out for tok in ("failed", "error:", "traceback", "exit code 1", "assertionerror"))
+    if any(k in tool_name for k in ("run", "command", "bash", "shell", "exec", "terminal")) and cmd_str and conv_id:
+        is_test_cmd = bool(_TEST_CMD_RE.search(cmd_str))
+        failed = (
+            bool(_GENERIC_CMD_FAILURE_RE.search(tool_output))
+            or is_err
+            or (isinstance(exit_code, int) and exit_code != 0)
+        )
+        if is_test_cmd or failed:
             with _STATE_LOCK:
                 state = _load_state_file(sp)
                 entry = dict(state.get(conv_id, {}))
                 if failed:
-                    entry["recent_error_text"] = tool_output.strip()[-400:]
-                    entry["last_test_passed"] = False
-                else:
+                    err_snip = tool_output.strip()[-400:]
+                    entry["recent_error_text"] = err_snip
+                    if err_snip:
+                        prev_errs = [str(e) for e in (entry.get("recent_errors") or []) if e]
+                        if err_snip not in prev_errs:
+                            prev_errs.append(err_snip)
+                        entry["recent_errors"] = prev_errs[-5:]
+                    if is_test_cmd:
+                        entry["last_test_passed"] = False
+                elif is_test_cmd:
                     entry.pop("recent_error_text", None)
+                    entry["recent_errors"] = []
                     entry["last_test_passed"] = True
                 state[conv_id] = entry
                 _save_state_file(sp, state)
-            actions.append("tracked_test_fail" if failed else "tracked_test_pass")
+            if is_test_cmd:
+                actions.append("tracked_test_fail" if failed else "tracked_test_pass")
+            elif failed:
+                actions.append("tracked_command_error")
 
     return {"ok": True, "actions": actions}
 

@@ -923,9 +923,11 @@ class EfficacyTracker:
         skill_name: str,
         max_bias: float = 1.5,
         half_life_days: float = 30.0,
+        refresh: bool = True,
     ) -> float:
         """Compute empirical outcome efficacy bias [-max_bias, +max_bias] using sigmoid scaling (ISS-15/16)."""
-        self.refresh_if_modified()
+        if refresh:
+            self.refresh_if_modified()
         rec = self._skills.get(skill_name)
         if not rec:
             return 0.0

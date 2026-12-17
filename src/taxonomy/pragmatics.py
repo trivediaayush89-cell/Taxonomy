@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import re
-from typing import FrozenSet, Optional, Set, Tuple
+from typing import FrozenSet, List, Optional, Set, Tuple
 
 MAX_DIRECTIVE_CHARS = 2048
 
@@ -70,8 +70,6 @@ _CONCEPTUAL_EXPLANATION_RE = re.compile(
     r"can\s+you\s+(?:quickly\s+|briefly\s+)?explain|help\s+me\s+understand\s+the\s+concept\s+of)\b"
     r"|^(?:what\s+is|what's|how\s+does)\s+(?:a|an)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,3}\s+"
     r"in\s+(?:javascript|typescript|python|rust|go|golang|java|c\+\+|sql|css|html|react|git)\b"
-    r"|^(?:who\s+was\s+the\s+architect\s+behind|how\s+do\s+(?:emergency\s+room\s+|hospital\s+)?(?:nurses|doctors)\s+prioritize|do\s+pixar\s+movies\s+|has\s+factory\s+automation\s+)\b"
-    r"|\b(?:mentioned\s+in\s+chapter\s+(?:one|\d+)|invented\s+the\s+slang\s+word|briefly\s+read\s+[^\n]{0,50}\bpaper\b)\b"
     r")",
     re.IGNORECASE,
 )
@@ -94,6 +92,8 @@ _META_STATUS_QUESTION_RE = re.compile(
     r"|^(?:did|have)\s+(?:we|i)\s+(?:already\s+)?(?:push|pushed|merge|merged|commit|committed|deploy|deployed|run|ran)\b[^\n]{0,80}\??$"
     r"|^(?:what|which)\s+(?:branch|commit|pr|version)\s+are\s+we\s+on\s*\??$"
     r"|^(?:are\s+we\s+on\s+(?:main|master)\s*\??|is\s+(?:this|the)\s+(?:branch|commit)\s+(?:already\s+)?pushed\s*\??)$"
+    r"|^(?:remind\s+me|what\s+did\s+we\s+(?:decide|agree\s+on)|what\s+decision\s+did\s+we)\b"
+    r"|^(?:can\s+you\s+|could\s+you\s+)?check\s+(?:if|whether)\s+[^\n]{0,90}\b(?:is\s+(?:running|listening|alive|up|healthy|finished|done)|has\s+(?:finished|completed|stopped))\b"
     r"|^(?:where\s+(?:does/will|does|will|would)|does|will)\s+(?:it|this|that)\s+fail"
     r"(?:\s+(?:right\s+now|rn|currently))?\s*\??$"
     r"|^(?:are\s+there\s+)?any\s+(?:more|remaining)\s+(?:issues|bugs|gaps|problems|todos?)\b"
@@ -101,6 +101,9 @@ _META_STATUS_QUESTION_RE = re.compile(
     r"|\bclose\s+to\s+(?:a|an)\s+[a-z0-9\s-]{2,35}\??$"
     r"|^(?:is\s+this|does\s+this)(?:\s+plan)?\s+(?:look\s+(?:right|good(?:\s+enough)?)|make\s+sense|good\s+enough|ready)(?:\s+(?:to\s+you|now|yet))?\s*\??$"
     r"|\bjust\s+tell\s+me\s+if\s+this\s+makes\s+sense\b"
+    r"|(?:^|\b)(?:give\s+me|write\s+me|draft\s+(?:me\s+)?|craft\s+(?:me\s+)?)\s+(?:a|an)\s+(?:\w+\s+){0,2}prompt\s+"
+    r"(?:i\s+can\s+(?:paste|use)|which\s+the\s+(?:main\s+)?agent|that\s+the\s+(?:main\s+)?agent|"
+    r"for\s+(?:an?\s+|the\s+)?(?:main\s+)?(?:agent|chat|llm|claude|assistant))\b"
     r")",
     re.IGNORECASE,
 )
@@ -115,32 +118,35 @@ _IMPERATIVE_EXEC_RE = re.compile(
 
 # Prompt-level negative deferrals and clause-level negative constraints
 _WHOLE_TURN_DEFERRAL_RE = re.compile(
-    r"(?:^|\b)(?:don'?t|do\s+not|won'?t|never|please\s+don'?t|hold\s+off\s+on|(?:please\s+)?skip)\s+"
+    r"(?:(?:^|\b)(?:don'?t|do\s+not|won'?t|never|please\s+don'?t|hold\s+off\s+on|(?:please\s+)?skip)\s+"
     r"(?:write|writing|implement|implementing|edit|editing|modify|modifying|change|changing|"
-    r"code|coding|run|running|test|testing|review|reviewing|touch|touching|create|creating|"
-    r"deploy|deploying|push|pushing)\b"
-    r"[^\n]{0,120}"
-    r"(?:,?\s*(?:just|only|first)\s+(?:read|tell\s+me|check|explain|confirm|say|let\s+me\s+know|"
-    r"look\s+at|see\s+if|summarize|discuss|answer)\b|"
-    r"\b(?:anything|production)\s+yet\b|\byet\s*[!.]*\s*$)",
+    r"refactor|refactoring|alter|altering|code|coding|run|running|test|testing|"
+    r"review|reviewing|touch|touching|create|creating|deploy|deploying|push|pushing|"
+    r"fix|fixing)\b"
+    r"[^\n]{0,140}"
+    r"(?:,?\s*(?:just|only|first|merely)\s+(?:read|inspect|tell\s+me|check|explain|confirm|say|"
+    r"let\s+me\s+know|look\s+at|see\s+if|summarize|discuss|answer|walk\s+(?:me\s+)?through|trace)\b"
+    r"|\b(?:anything|production)\s+yet\b|\byet\s*[!.]*\s*$)"
+    r"|\bbefore\s+(?:making|doing)\s+any\s+(?:edits?|changes?|modifications?|code\s+changes?)\b"
+    r"[^\n]{0,120}\b(?:read|inspect|check|confirm|explain|verify|summarize)\b)",
     re.IGNORECASE,
 )
 
 _NEGATED_CLAUSE_RE = re.compile(
-    r"(?:^|[,;.]\s*|\band\s+|\bbut\s+)"
-    r"(?:(?:don'?t|do\s+not|won'?t|never|skip|avoid)\s+"
+    r"(?:(?:^|[,;.]\s*|\band\s+|\bbut\s+)"
+    r"(?:please\s+)?(?:don'?t|do\s+not|won'?t|never|skip|avoid)\s+"
     r"(?:write|writing|run|running|do|doing|add|adding|make|making|implement|implementing|"
-    r"modify|modifying|edit|editing|touch|touching|deploy|deploying|ship|shipping)?\s*"
-    r"[^,.;!?\n]{1,90}"
-    r"|without\s+(?:writing|running|adding|doing)\s+(?:tests?|unit\s+tests?|code\s+review|review|deployments?|deploys?)\b[^,.;!?\n]{0,40})",
+    r"modify|modifying|edit|editing|refactor|refactoring|alter|altering|touch|touching|deploy|deploying|ship|shipping)?\s*"
+    r"[^,.;!?\n]{1,100}"
+    r"|\bwithout\s+[a-z]+ing\b[^,.;!?\n]{0,110})",
     re.IGNORECASE,
 )
 
 _NEGATED_INTENT_MAP: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:tests?|testing|tdd|pytest|qa|specs?)\b", re.IGNORECASE), "testing"),
-    (re.compile(r"\b(?:code\s+review|review|reviews|reviewing)\b", re.IGNORECASE), "review"),
+    (re.compile(r"\b(?:code[\s-]+review|review|reviews|reviewing)\b", re.IGNORECASE), "review"),
     (re.compile(r"\b(?:implement|implementing|coding|code\s+changes?|edit|edits|editing)\b", re.IGNORECASE), "implement"),
-    (re.compile(r"\b(?:deploy|deploying|ship|shipping|push|pushing|commit|committing)\b", re.IGNORECASE), "deploy"),
+    (re.compile(r"\b(?:deploy|deploying|ship|shipping|push|pushing|commit|committing|prs?|pull\s+requests?)\b", re.IGNORECASE), "deploy"),
     (re.compile(r"\b(?:ui|frontend|css|tailwind|animations?|styling)\b", re.IGNORECASE), "ui"),
 )
 
@@ -173,6 +179,41 @@ class SpeechActResult:
     negation: NegationInfo
 
 
+_LOG_RUN_LINE_RE = re.compile(
+    r"^\s*(?:DEBUG|INFO|WARN(?:ING)?|ERROR|TRACE|FATAL|\[\d{4}-|\d{4}-\d{2}-\d{2}[T\s]|"
+    r"at\s+\S+\(|File\s+\"[^\"]+\",\s+line\s+\d+)",
+    re.IGNORECASE,
+)
+
+
+def _collapse_log_runs(text: str, pasted_hits: list[str]) -> str:
+    """Drop multi-line (>= 4 consecutive) log/traceback dumps while keeping signal tokens."""
+    lines = text.splitlines()
+    if len(lines) < 6:
+        return text
+    kept: list[str] = []
+    run: list[str] = []
+
+    def _flush_run() -> None:
+        if len(run) >= 4:
+            snippet = "\n".join(run[:40])[:4096]
+            found = _INLINE_PATH_OR_ERROR_RE.findall(snippet)
+            if found:
+                pasted_hits.extend(found[:12])
+        else:
+            kept.extend(run)
+        run.clear()
+
+    for ln in lines:
+        if _LOG_RUN_LINE_RE.match(ln):
+            run.append(ln)
+        else:
+            _flush_run()
+            kept.append(ln)
+    _flush_run()
+    return "\n".join(kept)
+
+
 def extract_directive_window(
     prompt: str,
     max_chars: int = MAX_DIRECTIVE_CHARS,
@@ -194,6 +235,7 @@ def extract_directive_window(
         return " "
 
     cleaned = _CODE_FENCE_RE.sub(_strip_large_fence, raw)
+    cleaned = _collapse_log_runs(cleaned, pasted_hits)
     cleaned = " ".join(cleaned.split())
     if not cleaned:
         cleaned = " ".join(raw[:max_chars].split())
@@ -204,8 +246,9 @@ def extract_directive_window(
         native_slash = m_nat.group(1).lower()
         cleaned = cleaned[m_nat.end():].strip()
 
-    was_truncated = len(cleaned) > max_chars
-    if was_truncated:
+    raw_collapsed_len = len(" ".join(raw.split()))
+    was_truncated = (len(cleaned) > max_chars) or (len(raw) > max_chars and len(cleaned) < raw_collapsed_len)
+    if len(cleaned) > max_chars:
         half = max_chars // 2
         head = cleaned[:half].rsplit(" ", 1)[0].strip()
         tail = cleaned[-half:].split(" ", 1)[-1].strip()
@@ -364,3 +407,46 @@ def classify_speech_act(prompt: str, max_chars: int = MAX_DIRECTIVE_CHARS) -> Sp
         directive=directive,
         negation=negation,
     )
+
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:\s*;\s*|\s*,\s*(?:and\s+then|and|then)\s+"
+    r"|\s*,\s+(?=(?:then\s+)?(?:debug|fix|investigate|trace|diagnose|troubleshoot|write|add|create|build|implement|scaffold|refactor|optimize|design|compare|test|verify|run|review|audit|check|draft|open|ship|deploy|document|summarize|polish|clean|strip|remove|convert|export|rebase|migrate|port|model|animate|prepare|grill)\b)"
+    r"|\s+(?:and\s+then|and\s+also|then)\s+|\s+\band\b\s+|(?:^|\n)\s*(?:\d+\.|[-*])\s+)"
+)
+_CLAUSE_ACTION_VERB_RE = re.compile(
+    r"\b(?:debug|fix|investigate|trace|diagnose|troubleshoot|write|add|create|build|"
+    r"implement|scaffold|refactor|optimize|design|compare|test|verify|run|review|audit|"
+    r"check|draft|open|ship|deploy|document|summarize|polish|clean|strip|remove|convert|"
+    r"export|rebase|migrate|port|model|animate)\b",
+    re.IGNORECASE,
+)
+
+
+def decompose_intent_clauses(text: str, max_clauses: int = 4) -> List[str]:
+    """Split a compound multi-task prompt into distinct engineering sub-clauses.
+
+    Returns an empty list for single-intent prompts (including conjunctions over nouns
+    such as 'React and Tailwind' or 'SQL injection, XSS, and leaked secrets').
+    """
+    clean = " ".join((text or "").strip().split())
+    if not clean or len(clean) < 20:
+        return []
+    parts = [p.strip(" ,;.") for p in _CLAUSE_SPLIT_RE.split(clean) if p and p.strip(" ,;.")]
+    if len(parts) < 2:
+        return []
+    valid: List[str] = []
+    seen = set()
+    for part in parts:
+        words = [w for w in re.findall(r"[a-z0-9_.-]+", part.lower()) if len(w) >= 2]
+        if len(words) < 2 or len(part) < 10:
+            continue
+        if not _CLAUSE_ACTION_VERB_RE.search(part):
+            continue
+        norm = part.lower()
+        if norm not in seen:
+            seen.add(norm)
+            valid.append(part)
+    if len(valid) < 2:
+        return []
+    return valid[:max(2, int(max_clauses))]

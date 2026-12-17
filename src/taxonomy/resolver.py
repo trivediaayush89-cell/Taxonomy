@@ -19,6 +19,7 @@ from taxonomy.pragmatics import (
     NATIVE_SLASH_COMMANDS,
     _UNIX_PATH_NAMES,
     classify_speech_act,
+    decompose_intent_clauses,
     extract_directive_window,
 )
 from taxonomy.security import SkillApprovalStore, get_default_approvals_path
@@ -92,6 +93,7 @@ BACKEND_ONLY_SIGNALS = frozenset({
 from taxonomy.registry import (
     get_meta_categories,
     get_opt_in_categories,
+    get_opt_in_registry_version,
     get_protected_sentries,
     is_meta_skill,
     is_opt_in_skill,
@@ -473,6 +475,8 @@ def _is_direct_name_match(
     base_spaced = base_name.replace("-", " ").replace("_", " ")
     is_single_word = ("-" not in base_name and "_" not in base_name)
     if is_single_word:
+        if base_name not in lower_prompt:
+            return False
         escaped = re.escape(base_name)
         return bool(
             re.search(
@@ -485,9 +489,9 @@ def _is_direct_name_match(
         )
     if compiled.name_lower in prompt_words or base_name in prompt_words:
         return True
-    if " " in compiled.name_spaced and re.search(rf"\b{re.escape(compiled.name_spaced)}\b", lower_prompt):
+    if " " in compiled.name_spaced and compiled.name_spaced in lower_prompt and re.search(rf"\b{re.escape(compiled.name_spaced)}\b", lower_prompt):
         return True
-    if " " in base_spaced and re.search(rf"\b{re.escape(base_spaced)}\b", lower_prompt):
+    if " " in base_spaced and base_spaced in lower_prompt and re.search(rf"\b{re.escape(base_spaced)}\b", lower_prompt):
         return True
     return False
 
@@ -670,7 +674,18 @@ class SkillResolver:
         self.bm25_index = BM25Index()
         self.bm25_index.build(self.indexer.all_skills, catalog_hash=self.get_catalog_hash())
 
+        self._neural_triage: Optional[Any] = None
+        self._meta_scorer: Optional[Any] = None
+        if self.semantic_provider is not None and getattr(self.semantic_provider, "supports_hybrid", False):
+            try:
+                from taxonomy.meta_scorer import CalibratedMetaScorer
+                self._meta_scorer = CalibratedMetaScorer()
+            except Exception:
+                self._meta_scorer = None
+
         self._compiled_cache: Dict[str, _CompiledSkillTokens] = {}
+        self._opt_in_cache: Dict[Tuple[str, float], bool] = {}
+        self._opt_in_cache_version: int = -1
         # Pre-compile tokens for all indexed skills so query #1 has zero cold-compilation latency
         for skill in self.indexer.all_skills:
             self._get_compiled(skill)
@@ -768,14 +783,24 @@ class SkillResolver:
         direct_prefer: Set[str],
     ) -> bool:
         """Restrict hyper-niche utilities and micro-principles unless explicitly invoked."""
-        if not is_opt_in_skill(skill):
+        cur_ver = get_opt_in_registry_version()
+        if self._opt_in_cache_version != cur_ver:
+            self._opt_in_cache.clear()
+            self._opt_in_cache_version = cur_ver
+        opt_key = (skill.name, skill.mtime)
+        is_opt = self._opt_in_cache.get(opt_key)
+        if is_opt is None:
+            is_opt = is_opt_in_skill(skill)
+            self._opt_in_cache[opt_key] = is_opt
+        if not is_opt:
             return True
         if skill.name in direct_prefer or direct_name_match or _is_explicit_slash_target(skill.name, slash_tokens):
             return True
         base_name = skill.name.lower().split(":", 1)[-1]
+        spaced = base_name.replace("-", " ").replace("_", " ")
         if ("-" in base_name or "_" in base_name) and (
             base_name in prompt_words
-            or re.search(rf"\b{re.escape(base_name.replace('-', ' ').replace('_', ' '))}\b", lower_prompt)
+            or (spaced in lower_prompt and re.search(rf"\b{re.escape(spaced)}\b", lower_prompt))
         ):
             return True
         if base_name.startswith("gstack-"):
@@ -860,6 +885,17 @@ class SkillResolver:
             return True
         return False
 
+    def _get_neural_triage(self) -> Optional[Any]:
+        if self._neural_triage is not None:
+            return self._neural_triage
+        try:
+            from taxonomy.neural_triage import NeuralTriageEngine
+            eng = NeuralTriageEngine()
+            self._neural_triage = eng if eng.is_ready() else False
+        except Exception:
+            self._neural_triage = False
+        return self._neural_triage if self._neural_triage is not False else None
+
     def _build_gate_bypass_result(
         self,
         gate_res: GateResult,
@@ -870,6 +906,9 @@ class SkillResolver:
         enable_triad: bool = True,
         allow_sentry_override: bool = False,
         shadow_mode: bool = False,
+        speech_act: Optional[str] = None,
+        p_coding: Optional[float] = None,
+        decomposed_clauses: Optional[List[str]] = None,
     ) -> ResolutionResult:
         """Construct a clean zero-skill abstention result when the gate vetoes routing."""
         total_elapsed = (time.perf_counter() - start_time) * 1000
@@ -899,6 +938,9 @@ class SkillResolver:
             shadow_mode=shadow_mode,
             shadow_skills=[],
             primary_skill=None,
+            speech_act=speech_act,
+            p_coding=p_coding,
+            decomposed_clauses=list(decomposed_clauses or []),
         )
 
     def _run_skill_semantic_rescue(
@@ -1035,7 +1077,10 @@ class SkillResolver:
         if not (self.enable_efficacy_bias and self.efficacy_tracker):
             return 0.0
         if hasattr(self.efficacy_tracker, "compute_efficacy_bias"):
-            return self.efficacy_tracker.compute_efficacy_bias(skill_name, max_bias=1.5)
+            try:
+                return self.efficacy_tracker.compute_efficacy_bias(skill_name, max_bias=1.5, refresh=False)
+            except TypeError:
+                return self.efficacy_tracker.compute_efficacy_bias(skill_name, max_bias=1.5)
         eff_stat = self.efficacy_tracker.get_skill_stats(skill_name)
         if eff_stat and (eff_stat.total_evaluations + eff_stat.tests_passed + eff_stat.tests_failed) >= 2:
             raw_bias = (eff_stat.win_rate - 50.0) / 100.0
@@ -1328,14 +1373,21 @@ class SkillResolver:
 
         # Pre-truncation eligibility filtering (Issue 12): filter blocked/opt-in/repo-incompatible/negated skills
         # BEFORE heapq.nlargest(64) truncation so incompatible skills cannot evict real lower-scored candidates.
+        _elig_cache: Dict[str, bool] = {}
+
         def _skill_is_eligible(skill: SkillMetadata) -> bool:
+            cached_elig = _elig_cache.get(skill.name)
+            if cached_elig is not None:
+                return cached_elig
             if skill.status == "deprecated" or self._is_skill_trust_blocked(skill):
+                _elig_cache[skill.name] = False
                 return False
             if phase_categories and skill.category not in phase_categories:
+                _elig_cache[skill.name] = False
                 return False
             compiled = self._get_compiled(skill)
             direct_name_match = _is_direct_name_match(compiled, prompt_words, lower_prompt)
-            return not self._is_candidate_blocked(
+            elig = not self._is_candidate_blocked(
                 skill,
                 compiled,
                 active_fp,
@@ -1348,6 +1400,8 @@ class SkillResolver:
                 direct_prefer,
                 suppressed_intents=suppressed_intents,
             )
+            _elig_cache[skill.name] = elig
+            return elig
 
         raw_pool_names = set(bm25_hits.keys()) | taste_named_skills | (efficacy_named_skills & set(bm25_hits.keys()))
         if slash_tokens:
@@ -1388,16 +1442,24 @@ class SkillResolver:
         min_rel_margin = HIGH_CONFIDENCE_REL_MARGIN_LARGE if is_large_catalog else HIGH_CONFIDENCE_REL_MARGIN_SMALL
         min_abs_margin = HIGH_CONFIDENCE_ABS_MARGIN_LARGE if is_large_catalog else HIGH_CONFIDENCE_ABS_MARGIN_SMALL
 
-        # Always-on Stage-1 Hybrid RRF + Stage-2 Cross-Encoder Brain for real catalogs (>= 30 skills or explicit)
+        # Always-on Semantic Brain v2 (Neural Triage + Contrastive Multi-Facet Stage-1 + Cross-Encoder Stage-2)
+        from taxonomy.semantic_brain import MAX_BRAIN_CATALOG_SKILLS, get_sibling_cluster
         is_hybrid_brain = bool(
             self.semantic_provider is not None
             and getattr(self.semantic_provider, "supports_hybrid", False)
             and (self._explicit_semantic_provider or catalog_n >= 30)
-            and catalog_n <= 600
+            and catalog_n <= MAX_BRAIN_CATALOG_SKILLS
         )
         hybrid_dense_sims: Dict[str, float] = {}
+        hybrid_raw_pos_sims: Dict[str, float] = {}
         hybrid_rrf_scores: Dict[str, float] = {}
         hybrid_ce_logits: Dict[str, float] = {}
+        hybrid_best_facets: Dict[str, str] = {}
+        hybrid_focus_queries: Dict[str, str] = {}
+        hybrid_cluster_map: Dict[str, str] = {}
+        hybrid_clause_winner_names: Set[str] = set()
+        decomposed_clauses: List[str] = []
+        triage_pred: Optional[Any] = None
         hybrid_brain_ran = False
         hybrid_rescued = False
         hybrid_ce_vetoed = False
@@ -1419,100 +1481,200 @@ class SkillResolver:
 
             has_explicit_req = bool(direct_prefer or has_real_slash_override)
             tiny_catalog_fast = catalog_n < 15 and top_ebm >= 8.0 and top_ebm_hits >= 2
+            indexed_ok = (
+                has_explicit_req
+                or tiny_catalog_fast
+                or self.semantic_provider.ensure_catalog_indexed(all_skills, catalog_hash=catalog_hash)
+            )
+            triage_engine = self._get_neural_triage() if (indexed_ok and not tiny_catalog_fast) else None
+
+            if indexed_ok and not has_explicit_req and not tiny_catalog_fast and triage_engine is not None:
+                try:
+                    q_vec_triage = self.semantic_provider._encode_query(routing_body or effective_prompt)
+                    triage_pred = triage_engine.evaluate(
+                        prompt=routing_body or effective_prompt,
+                        query_vec=q_vec_triage,
+                        gate_reason=gate_res.reason,
+                        active_embed_model_id=getattr(self.semantic_provider, "embed_model_id", None),
+                        explicit_override=has_explicit_req,
+                        force_route=force_route,
+                    )
+                except Exception:
+                    triage_pred = None
+
+                if triage_pred is not None and triage_pred.should_veto and not force_route:
+                    veto_gate = GateResult(
+                        should_route=False,
+                        tier=0,
+                        reason=triage_pred.veto_reason or "neural_triage_veto",
+                        latency_ms=round((time.perf_counter() - start_time) * 1000, 3),
+                    )
+                    if record_telemetry:
+                        from taxonomy.telemetry import telemetry
+                        telemetry.record_gate(veto_gate.tier, veto_gate.should_route, veto_gate.latency_ms, veto_gate.reason)
+                    return self._build_gate_bypass_result(
+                        gate_res=veto_gate,
+                        start_time=start_time,
+                        catalog_hash=catalog_hash,
+                        phase=phase,
+                        direct_prefer=direct_prefer,
+                        enable_triad=effective_enable_triad,
+                        allow_sentry_override=effective_allow_sentry_override,
+                        shadow_mode=shadow_mode,
+                        speech_act=triage_pred.speech_act,
+                        p_coding=triage_pred.p_coding,
+                    )
+
+                if triage_pred is not None and triage_pred.negated_intents:
+                    suppressed_intents = suppressed_intents | set(triage_pred.negated_intents)
+                    _elig_cache.clear()
+                    candidate_skills = [sk for sk in candidate_skills if _skill_is_eligible(sk)]
+
             clear_lexical_lock = (
                 not soft_rescue_candidate
-                and top_ebm >= max(direct_min_score * 1.15, 20.0)
+                and not gate_res.reason.startswith("ambiguous_domain_match")
+                and (triage_pred is None or triage_pred.p_coding >= 0.55)
+                and top_ebm >= max(direct_min_score, 18.0)
                 and top_ebm_hits >= 3
                 and ebm_rel_margin >= 0.35
             )
-            if not has_explicit_req and not tiny_catalog_fast and not clear_lexical_lock:
+            if indexed_ok and not has_explicit_req and not tiny_catalog_fast and not clear_lexical_lock:
                 all_eligible_skills = [sk for sk in all_skills if _skill_is_eligible(sk)]
                 eligible_bm25_map = {
                     sk.name: bm25_scores[sk.name]
                     for sk in all_eligible_skills
                     if bm25_scores.get(sk.name, 0.0) > 0.0
                 }
-                hybrid_dense_sims, hybrid_rrf_scores = self.semantic_provider.hybrid_rrf_scores(
+                decomposed_clauses = decompose_intent_clauses(routing_body or effective_prompt)
+                rerank_cap = (
+                    12
+                    if (len(decomposed_clauses) >= 2 or soft_rescue_candidate)
+                    else (8 if catalog_n >= 300 else 10)
+                )
+                ret = self.semantic_provider.hybrid_multi_clause_retrieve(
                     effective_prompt,
+                    decomposed_clauses,
                     all_eligible_skills,
                     eligible_bm25_map,
                     catalog_hash=catalog_hash,
+                    max_rerank_pool=rerank_cap,
                 )
+                hybrid_dense_sims = ret.contrastive_margins
+                hybrid_raw_pos_sims = ret.dense_sims
+                hybrid_rrf_scores = ret.rrf_scores
+                hybrid_best_facets = ret.best_facet_texts
+                hybrid_focus_queries = ret.focus_queries
+                hybrid_cluster_map = ret.cluster_map
+                hybrid_clause_winner_names = {wn for _cl, wn, wsc in ret.clause_winners if wsc >= 0.44}
+
                 if hybrid_dense_sims or hybrid_rrf_scores:
                     hybrid_brain_ran = True
                     dense_sorted_names = [
                         n for n, _sim in sorted(hybrid_dense_sims.items(), key=lambda kv: (-kv[1], kv[0]))
                     ]
                     dense_top3 = set(dense_sorted_names[:3])
-                    # Skip Stage-2 Cross-Encoder only when BM25 + Dense strongly agree AND already satisfy DIRECT margins
                     req_direct_pre = max(direct_min_score, HIGH_CONFIDENCE_MIN_SCORE_LARGE) if soft_rescue_candidate else direct_min_score
                     req_rel_pre = max(min_rel_margin, HIGH_CONFIDENCE_REL_MARGIN_LARGE) if soft_rescue_candidate else min_rel_margin
+                    dense_top1_name = dense_sorted_names[0] if dense_sorted_names else ""
+                    dense_top1_sim = hybrid_dense_sims.get(dense_top1_name, 0.0) if dense_top1_name else 0.0
+                    dense_top2_sim = hybrid_dense_sims.get(dense_sorted_names[1], 0.0) if len(dense_sorted_names) > 1 else 0.0
+                    base_d1 = dense_top1_name.split(":")[-1].lower() if dense_top1_name else ""
+                    d1_safe_without_ce = (
+                        ("-" in base_d1 or "_" in base_d1)
+                        or (triage_pred is None or triage_pred.p_coding >= 0.90)
+                        or bm25_hits.get(dense_top1_name, 0) >= 2
+                    )
+                    decisive_dense_top1 = bool(
+                        dense_top1_name
+                        and len(decomposed_clauses) < 2
+                        and d1_safe_without_ce
+                        and (triage_pred is None or triage_pred.p_coding >= 0.85)
+                        and dense_top1_sim >= 0.70
+                        and (dense_top1_sim - dense_top2_sim) >= 0.05
+                    )
+                    unanimous_stage1_top1 = bool(
+                        dense_top1_name
+                        and top_ebm_name == dense_top1_name
+                        and top_ebm >= 6.0
+                        and top_ebm_hits >= 1
+                        and dense_top1_sim >= 0.66
+                        and ((dense_top1_sim - dense_top2_sim) >= 0.045 or ebm_rel_margin >= 0.25)
+                        and (triage_pred is None or triage_pred.p_coding >= 0.82)
+                    )
                     stage1_agreed = bool(
-                        not soft_rescue_candidate
-                        and top_ebm >= 10.0
-                        and top_ebm_hits >= 2
-                        and ebm_rel_margin >= max(0.32, req_rel_pre)
-                        and (
-                            (top_ebm_name in dense_top3 and hybrid_dense_sims.get(top_ebm_name, 0.0) >= 0.45)
-                            or (top_ebm >= 12.0 and top_ebm_hits >= 3 and ebm_rel_margin >= 0.35)
+                        decisive_dense_top1
+                        or (
+                            not soft_rescue_candidate
+                            and len(decomposed_clauses) < 2
+                            and not gate_res.reason.startswith("ambiguous_domain_match")
+                            and (
+                                unanimous_stage1_top1
+                                or (
+                                    (triage_pred is None or triage_pred.p_coding >= 0.78)
+                                    and top_ebm >= 10.0
+                                    and top_ebm_hits >= 2
+                                    and ebm_rel_margin >= max(0.32, req_rel_pre)
+                                    and (
+                                        (top_ebm_name in dense_top3 and hybrid_dense_sims.get(top_ebm_name, 0.0) >= 0.45)
+                                        or (top_ebm >= 12.0 and top_ebm_hits >= 3 and ebm_rel_margin >= 0.35)
+                                    )
+                                    and (top_ebm >= req_direct_pre or catalog_n <= 150)
+                                )
+                            )
                         )
-                        and (top_ebm >= req_direct_pre or catalog_n <= 150)
                     )
 
-                    # Build Stage-2 top-10 rerank pool from RRF + top BM25 + top Dense
-                    rrf_top = sorted(
+                    pool_names = list(ret.rerank_pool[:rerank_cap]) if ret.rerank_pool else sorted(
                         hybrid_rrf_scores.keys(),
                         key=lambda n: (-hybrid_rrf_scores[n], -eligible_bm25_map.get(n, 0.0), n),
-                    )[:6]
-                    bm_top = [n for n, _, _ in eligible_bm25[:4] if n not in rrf_top]
-                    dense_top = [
-                        n for n in dense_sorted_names[:4]
-                        if n not in rrf_top and n not in bm_top
-                    ]
-                    pool_names = (rrf_top + bm_top + dense_top)[:10]
+                    )[:rerank_cap]
                     eligible_by_name = {sk.name: sk for sk in all_eligible_skills}
+                    if self.taste_profile and not taste_is_empty and len(pool_names) < rerank_cap:
+                        pool_set_r = set(pool_names)
+                        for tw_name, tw_w in sorted(
+                            self.taste_profile.weights.items(),
+                            key=lambda kv: (-kv[1], kv[0]),
+                        ):
+                            if (
+                                tw_w > 0.0
+                                and tw_name in eligible_by_name
+                                and tw_name not in pool_set_r
+                                and (eligible_bm25_map.get(tw_name, 0.0) > 0.0 or hybrid_dense_sims.get(tw_name, 0.0) >= 0.45)
+                            ):
+                                pool_names.append(tw_name)
+                                pool_set_r.add(tw_name)
+                                if len(pool_names) >= rerank_cap:
+                                    break
                     rerank_pool_skills = [eligible_by_name[n] for n in pool_names if n in eligible_by_name]
                     if rerank_pool_skills and not stage1_agreed:
                         hybrid_ce_logits = self.semantic_provider.rerank(
                             effective_prompt,
                             rerank_pool_skills,
-                            top_k=10,
+                            top_k=rerank_cap,
+                            best_facets=hybrid_best_facets,
+                            focus_queries=hybrid_focus_queries,
                         )
-                    # Merge newly surfaced semantic candidates into candidate_skills (skip noisy low-sim dust)
+                    # Merge newly surfaced semantic candidates into candidate_skills
+                    strong_lexical_already = bool(top_ebm >= 12.0 and len(eligible_bm25) >= 3)
                     cand_by_name = {sk.name: sk for sk in candidate_skills}
-                    for n in set(pool_names) | {
-                        name for name, sim in hybrid_dense_sims.items() if sim >= 0.52
+                    for n in set(pool_names) | hybrid_clause_winner_names | {
+                        name for name, sim in hybrid_dense_sims.items() if sim >= (0.54 if strong_lexical_already else 0.46)
                     }:
+                        if strong_lexical_already and n not in cand_by_name:
+                            ce_n = hybrid_ce_logits.get(n)
+                            if n not in hybrid_clause_winner_names and (ce_n is None or ce_n < -2.2):
+                                continue
                         if n not in cand_by_name and n in eligible_by_name:
                             cand_by_name[n] = eligible_by_name[n]
                     candidate_skills = list(cand_by_name.values())
 
-                    if hybrid_ce_logits:
-                        max_ce = max(hybrid_ce_logits.values())
-                        max_dense = max(hybrid_dense_sims.values()) if hybrid_dense_sims else 0.0
-                        single_word_top = bool(top_ebm_name and "-" not in top_ebm_name and "_" not in top_ebm_name)
-                        rescue_floor_check = (
-                            SOFT_RESCUE_MIN_SCORE_LARGE if is_large_catalog else max(effective_threshold + 4.5, SOFT_RESCUE_MIN_SCORE_SMALL)
-                        )
-                        has_strong_bm25_rescue = bool(top_ebm_hits >= SOFT_RESCUE_MIN_HITS and top_ebm >= rescue_floor_check)
-                        if soft_rescue_candidate:
-                            # Unmatched gate requires either strong BM25 Soft Rescue OR Cross-Encoder/Dense agreement
-                            if not has_strong_bm25_rescue and max_ce < -4.2 and not (max_ce >= -6.2 and max_dense >= 0.60):
-                                hybrid_ce_vetoed = True
-                        elif (
-                            not force_route
-                            and single_word_top
-                            and top_ebm_hits <= 2
-                            and max_ce < -8.0
-                            and max_dense < 0.55
-                        ):
-                            hybrid_ce_vetoed = True
-
-        max_ce_global = max(hybrid_ce_logits.values()) if hybrid_ce_logits else -10.0
+        max_ce_global = max(hybrid_ce_logits.values()) if hybrid_ce_logits else None
         sorted_ce_vals = sorted(hybrid_ce_logits.values(), reverse=True) if hybrid_ce_logits else []
-        second_ce_global = sorted_ce_vals[1] if len(sorted_ce_vals) > 1 else -12.0
+        second_ce_global = sorted_ce_vals[1] if len(sorted_ce_vals) > 1 else None
+        triage_p_coding = triage_pred.p_coding if triage_pred is not None else 0.78
+        triage_p_imp = triage_pred.p_imperative if triage_pred is not None else 0.72
         online_pref_biases: Dict[str, float] = {}
-        if is_hybrid_brain and hasattr(self.semantic_provider, "compute_online_preference_biases"):
+        if hybrid_brain_ran and hasattr(self.semantic_provider, "compute_online_preference_biases"):
             try:
                 online_pref_biases = self.semantic_provider.compute_online_preference_biases(
                     effective_prompt,
@@ -1520,6 +1682,10 @@ class SkillResolver:
                 )
             except Exception:
                 online_pref_biases = {}
+
+        from taxonomy.meta_scorer import CalibratedMetaScorer, extract_meta_features
+        meta_scorer = self._meta_scorer or CalibratedMetaScorer()
+        calibrated_probs: Dict[str, float] = {}
 
         for skill in candidate_skills:
             compiled = self._get_compiled(skill)
@@ -1529,87 +1695,73 @@ class SkillResolver:
             raw_bm = bm25_scores.get(skill.name, 0.0)
             bm_hits = bm25_hits.get(skill.name, 0)
             sim = hybrid_dense_sims.get(skill.name, 0.0)
+            pos_sim = hybrid_raw_pos_sims.get(skill.name, sim)
             ce = hybrid_ce_logits.get(skill.name)
 
             if hybrid_ce_vetoed:
                 continue
 
+            pref_nudge = online_pref_biases.get(skill.name, 0.0)
+            is_pref_sentry = is_protected_sentry(skill, allow_override=effective_allow_sentry_override) or (
+                not effective_allow_sentry_override and skill.category in ("decision.review", "verification.qa")
+            )
+            eff_online_nudge = 0.0 if (pref_nudge < 0.0 and is_pref_sentry) else pref_nudge
+
             if hybrid_brain_ran:
-                if soft_rescue_candidate:
-                    rescue_floor_item = (
-                        SOFT_RESCUE_MIN_SCORE_LARGE if is_large_catalog else max(effective_threshold + 4.5, SOFT_RESCUE_MIN_SCORE_SMALL)
-                    )
-                    bm_soft_ok = bm_hits >= SOFT_RESCUE_MIN_HITS and raw_bm >= rescue_floor_item
-                    if bm_soft_ok:
-                        if ce is not None and ce <= -7.0:
-                            score = (raw_bm * 0.65) + (sim * 2.5)
-                        else:
-                            ce_bonus = max(0.0, (ce + 5.0) / 5.0) * 3.0 if ce is not None else 0.0
-                            score = raw_bm + (sim * 3.0) + ce_bonus
-                        sel_source = "rerank" if ce is not None else "hybrid"
-                    elif ce is not None and ce >= 2.0:
-                        score = max(effective_threshold + 1.0, 14.0 + min(10.0, ce * 1.15) + (sim * 4.0) + (raw_bm * 0.5))
-                        sel_source = "rerank"
-                    elif ce is not None and (ce >= -4.2 or (ce >= -6.2 and sim >= 0.60) or (raw_bm >= 6.0 and sim >= 0.45 and ce >= -5.5)):
-                        ce_norm = max(0.0, (ce + 6.2) / 6.2) * 6.5
-                        score = max(effective_threshold + 0.5, ce_norm + (sim * 4.5) + (raw_bm * 0.5))
-                        sel_source = "rerank"
-                    elif ce is None and sim >= 0.56 and raw_bm >= 4.0:
-                        score = max(effective_threshold + 0.2, min(8.0, (sim * 6.0) + (raw_bm * 0.4)))
-                        sel_source = "hybrid"
-                    else:
-                        continue
-                elif ce is not None:
-                    is_clear_ce_winner = bool(
-                        ce == max_ce_global and ce >= -4.0 and (max_ce_global - second_ce_global) >= 3.0
-                    )
-                    if ce >= 2.0:
-                        score = max(raw_bm, 14.0 + min(11.0, ce * 1.15) + (sim * 4.0) + min(5.5, raw_bm * 0.35))
-                    elif raw_bm > 0.0 and raw_bm < effective_threshold and bm_hits <= 1 and ce < 2.0 and not is_clear_ce_winner:
-                        score = raw_bm
-                    elif ce >= 0.0:
-                        if raw_bm > 0.0 and top_ebm >= 18.0 and raw_bm < (top_ebm * 0.55) and ce < 1.8:
-                            score = raw_bm + (ce * 1.5)
-                        else:
-                            score = max(raw_bm, 12.0 + (ce * 1.15) + (sim * 3.5) + min(5.5, raw_bm * 0.35))
-                    elif is_clear_ce_winner:
-                        score = max(raw_bm, 10.5 + ((ce + 4.0) * 1.5) + (sim * 4.0) + (raw_bm * 0.35))
-                    else:
-                        ce_norm = max(0.0, (ce + 8.5) / 8.5) * 6.0
-                        dense_boost = max(0.0, sim - 0.35) * 6.0
-                        bm_contrib = raw_bm * 0.85
-                        score = max(raw_bm, ce_norm + dense_boost + bm_contrib) if raw_bm > 0.0 else (ce_norm + dense_boost) * 0.65
+                repo_aff = -0.4 if (soft_suppress_ui and is_ui_skill and not direct_name_match) else (
+                    0.35 if (phase and phase_categories and skill.category in phase_categories) else 0.0
+                )
+                runner_ce = (
+                    second_ce_global
+                    if (ce is not None and max_ce_global is not None and ce == max_ce_global)
+                    else max_ce_global
+                )
+                feats = extract_meta_features(
+                    raw_bm25=raw_bm,
+                    bm25_hits=bm_hits,
+                    max_pos_sim=pos_sim,
+                    contrastive_sim=sim,
+                    stage2_logit=ce,
+                    runner_up_stage2_logit=runner_ce,
+                    p_coding=triage_p_coding,
+                    p_imperative=triage_p_imp,
+                    repo_affinity=repo_aff,
+                    online_pref_bias=eff_online_nudge,
+                    stage2_ran=bool(hybrid_ce_logits),
+                )
+                cal_p = meta_scorer.predict_prob(feats)
+                calibrated_probs[skill.name] = cal_p
+                score = cal_p * 24.0
+                if skill.name in hybrid_clause_winner_names and cal_p >= (meta_scorer.abstain_thresh * 0.90):
+                    # Ensure distinct-cluster multi-intent clause winners surface together near the top
+                    score = max(score, 12.0 + cal_p * 6.0)
+                if eff_online_nudge != 0.0:
+                    score = max(0.1, score + eff_online_nudge)
+                if ce is not None:
                     sel_source = "rerank"
+                elif raw_bm > 0.0 and sim >= 0.35:
+                    sel_source = "hybrid"
+                elif sim >= 0.42:
+                    sel_source = "semantic"
                 else:
-                    if hybrid_ce_logits:
-                        if raw_bm <= 0.0 and sim < 0.52:
-                            score = 0.0
-                        else:
-                            score = min(4.8, (raw_bm * 0.35) + (max(0.0, sim - 0.42) * 5.0))
-                            if raw_bm > 0.0:
-                                score = max(score, raw_bm * 0.75)
-                    else:
-                        if raw_bm > 0.0:
-                            # Proportional semantic scaling avoids compressing relative margins between #1 and #2
-                            score = raw_bm * (1.0 + max(0.0, sim - 0.35) * 0.25)
-                        else:
-                            score = max(0.0, sim - 0.35) * 12.0 if sim >= 0.52 else 0.0
-                    sel_source = "hybrid" if (raw_bm > 0.0 and sim >= 0.38) else ("semantic" if sim >= 0.52 else "lexical")
+                    sel_source = "lexical"
             else:
                 score = raw_bm
                 sel_source = "lexical"
+                if score > 0.0 and eff_online_nudge != 0.0:
+                    score = max(0.1, score + eff_online_nudge)
+                if soft_suppress_ui and is_ui_skill and not direct_name_match:
+                    score = max(0.0, score - 3.0)
 
-            pref_nudge = online_pref_biases.get(skill.name, 0.0)
-            if score > 0.0 and pref_nudge != 0.0:
-                is_pref_sentry = is_protected_sentry(skill, allow_override=effective_allow_sentry_override) or (
-                    not effective_allow_sentry_override and skill.category in ("decision.review", "verification.qa")
+            relevance_hits = bm_hits + (
+                1
+                if (
+                    hybrid_brain_ran
+                    and (ce is not None or sim >= 0.38 or skill.name in hybrid_clause_winner_names)
+                    and score > 0.0
                 )
-                if pref_nudge > 0.0 or not is_pref_sentry:
-                    score = max(0.1, score + pref_nudge)
-
-            if soft_suppress_ui and is_ui_skill and not direct_name_match:
-                score = max(0.0, score - 3.0)
-            relevance_hits = bm_hits + (1 if (hybrid_brain_ran and (ce is not None or sim >= 0.38) and score > 0.0) else 0)
+                else 0
+            )
             if score <= 0.0 and soft_suppress_ui and is_ui_skill and not direct_name_match:
                 relevance_hits = 0
             if score > 0.0:
@@ -1649,9 +1801,13 @@ class SkillResolver:
                 if has_real_lexical_hit:
                     lexical_base_scores[skill.name] = round(raw_bm + (skill.priority / 100.0), 2)
                     lexical_hits_by_skill[skill.name] = lexical_hits
-                elif hybrid_brain_ran and (ce is not None or sim >= 0.42):
+                elif hybrid_brain_ran and (ce is not None or sim >= 0.40 or skill.name in hybrid_clause_winner_names):
                     lexical_base_scores[skill.name] = round(base_score, 2)
                     lexical_hits_by_skill[skill.name] = relevance_hits
+
+                sk_cluster_id = get_sibling_cluster(skill.name, cluster_map=hybrid_cluster_map) if hybrid_brain_ran else None
+                sk_cal_prob = calibrated_probs.get(skill.name)
+                sk_cont = round(sim, 4) if hybrid_brain_ran else None
 
                 if not has_taste_entry and not has_eff_entry:
                     final_score = max(0.0, round(base_score, 2))
@@ -1664,6 +1820,10 @@ class SkillResolver:
                         efficacy_bias=0.0,
                         final_score=final_score,
                         selection_source=sel_source,
+                        calibrated_prob=sk_cal_prob,
+                        contrastive_margin=sk_cont,
+                        cluster_id=sk_cluster_id,
+                        stage2_score=ce,
                     )
                     continue
 
@@ -1681,6 +1841,13 @@ class SkillResolver:
 
                 if (suppress_ui_categories or soft_suppress_ui) and is_ui_skill:
                     taste_bias = 0.0
+
+                if hybrid_brain_ran and skill.name not in direct_prefer:
+                    cal_p_sk = calibrated_probs.get(skill.name, 0.0)
+                    if cal_p_sk < (meta_scorer.abstain_thresh * 0.85) and taste_bias > 0.0:
+                        taste_bias = 0.0
+                    elif taste_bias != 0.0:
+                        taste_bias = max(-1.5, min(1.5, taste_bias))
 
                 is_sentry = is_protected_sentry(skill, allow_override=effective_allow_sentry_override) or (
                     not effective_allow_sentry_override and skill.category in ("decision.review", "verification.qa")
@@ -1715,6 +1882,10 @@ class SkillResolver:
                     efficacy_bias=round(efficacy_bias, 2),
                     final_score=round(final_score, 2),
                     selection_source=sel_source,
+                    calibrated_prob=sk_cal_prob,
+                    contrastive_margin=sk_cont,
+                    cluster_id=sk_cluster_id,
+                    stage2_score=ce,
                 )
 
                 if taste_bias != 0.0:
@@ -1731,15 +1902,48 @@ class SkillResolver:
                 scores = {}
             elif hybrid_brain_ran and scores:
                 top_sem_name = max(scores.keys(), key=lambda n: (scores[n], n))
-                if scores[top_sem_name] >= effective_threshold:
+                top_cal_p = calibrated_probs.get(top_sem_name, 0.0)
+                top_cont_sr = hybrid_dense_sims.get(top_sem_name, 0.0)
+                base_sem = top_sem_name.split(":")[-1].lower()
+                is_single_word_eng = (
+                    base_sem.isalpha()
+                    and len(base_sem) >= 3
+                    and base_sem not in {"tdd"}
+                )
+                if is_single_word_eng:
+                    top_ce_sr = hybrid_ce_logits.get(top_sem_name)
+                    top_hits_sr = bm25_hits.get(top_sem_name, 0)
+                    if not (
+                        top_hits_sr >= 2
+                        or (top_cont_sr >= 0.60 and top_ce_sr is not None and top_ce_sr >= -1.0)
+                        or triage_p_coding >= 0.90
+                    ):
+                        top_cal_p = 0.0
+                if (
+                    triage_pred is not None
+                    and triage_pred.speech_act == "casual_world_trivia"
+                    and triage_p_coding < 0.72
+                    and bm25_scores.get(top_sem_name, 0.0) < 10.0
+                    and top_cont_sr < 0.62
+                    and (hybrid_ce_logits.get(top_sem_name) is None or hybrid_ce_logits[top_sem_name] < 0.0)
+                ):
+                    top_cal_p = 0.0
+                if (
+                    (top_cal_p >= meta_scorer.abstain_thresh and triage_p_coding >= 0.30)
+                    or (
+                        top_cal_p >= 0.21
+                        and triage_p_coding >= 0.85
+                        and triage_p_imp >= 0.75
+                        and top_cont_sr >= 0.48
+                    )
+                ):
                     hybrid_rescued = True
                     gate_res = GateResult(
                         should_route=True,
                         tier=2,
                         reason=(
                             f"semantic_brain_rescue (tier 2, top={top_sem_name}, "
-                            f"ce={hybrid_ce_logits.get(top_sem_name, 0.0):.2f}, "
-                            f"sim={hybrid_dense_sims.get(top_sem_name, 0.0):.2f})"
+                            f"p={top_cal_p:.2f}, sim={hybrid_dense_sims.get(top_sem_name, 0.0):.2f})"
                         ),
                         latency_ms=gate_res.latency_ms,
                     )
@@ -1838,6 +2042,8 @@ class SkillResolver:
                             enable_triad=effective_enable_triad,
                             allow_sentry_override=effective_allow_sentry_override,
                             shadow_mode=shadow_mode,
+                            speech_act=triage_pred.speech_act if triage_pred is not None else None,
+                            p_coding=triage_pred.p_coding if triage_pred is not None else None,
                         )
             elif not hybrid_rescued:
                 if record_telemetry:
@@ -1852,6 +2058,8 @@ class SkillResolver:
                     enable_triad=effective_enable_triad,
                     allow_sentry_override=effective_allow_sentry_override,
                     shadow_mode=shadow_mode,
+                    speech_act=triage_pred.speech_act if triage_pred is not None else None,
+                    p_coding=triage_pred.p_coding if triage_pred is not None else None,
                 )
 
         if record_telemetry:
@@ -1909,58 +2117,101 @@ class SkillResolver:
         req_rel_margin = max(min_rel_margin, HIGH_CONFIDENCE_REL_MARGIN_LARGE) if bm25_rescued else min_rel_margin
         req_abs_margin = max(min_abs_margin, HIGH_CONFIDENCE_ABS_MARGIN_LARGE) if bm25_rescued else min_abs_margin
 
+        active_clause_winners = {
+            n for n in hybrid_clause_winner_names
+            if n in scores and calibrated_probs.get(n, 0.0) >= meta_scorer.abstain_thresh
+        }
+
         if has_explicit_override:
             confidence = "high"
             confidence_score = 1.0
             dispatch_mode = "direct"
+            abstained = False
+            abstention_reason = None
         elif semantic_rescued:
             confidence = "medium"
             confidence_score = round(0.50 + min(0.24, relative_margin * 0.8), 2)
             dispatch_mode = "shortlist"
-        elif hybrid_brain_ran and hybrid_ce_logits:
-            sorted_ce = sorted(hybrid_ce_logits.values(), reverse=True)
-            ce_top = sorted_ce[0]
-            ce_second = sorted_ce[1] if len(sorted_ce) > 1 else -10.0
-            ce_margin = ce_top - ce_second
-            top_name_c = max(scores.keys(), key=lambda n: (scores[n], n))
-            runner_name_c = sorted(scores.keys(), key=lambda n: (-scores[n], n))[1] if len(scores) > 1 else ""
-            from taxonomy.semantic_brain import get_sibling_cluster
+            abstained = False
+            abstention_reason = None
+        elif hybrid_brain_ran:
+            ranked_names = sorted(scores.keys(), key=lambda n: (-calibrated_probs.get(n, 0.0), -scores[n], n))
+            top_name_c = ranked_names[0]
+            runner_name_c = ranked_names[1] if len(ranked_names) > 1 else ""
+            top_p = calibrated_probs.get(top_name_c, 0.0)
+            runner_p = calibrated_probs.get(runner_name_c, 0.0) if runner_name_c else 0.0
+            top_ce_c = hybrid_ce_logits.get(top_name_c)
+            runner_ce_c = hybrid_ce_logits.get(runner_name_c) if runner_name_c else None
+            ce_margin_c = (
+                (top_ce_c - runner_ce_c)
+                if (top_ce_c is not None and runner_ce_c is not None)
+                else None
+            )
+            top_bm_c = bm25_scores.get(top_name_c, 0.0)
+            runner_bm_c = bm25_scores.get(runner_name_c, 0.0) if runner_name_c else 0.0
+            bm_rel_c = ((top_bm_c - runner_bm_c) / top_bm_c) if top_bm_c > 0.0 else 0.0
+            clear_stage2_or_bm_separation = bool(
+                (ce_margin_c is not None and ce_margin_c >= 1.8 and top_ce_c is not None and top_ce_c >= 0.0)
+                or (bm_rel_c >= 0.35 and top_bm_c >= 18.0)
+            )
             same_cluster_tie = bool(
                 runner_name_c
-                and get_sibling_cluster(top_name_c) == get_sibling_cluster(runner_name_c)
-                and second_ebm >= max(effective_threshold * 1.5, 6.0)
-                and ebm_rel_margin < 0.42
+                and not clear_stage2_or_bm_separation
+                and get_sibling_cluster(top_name_c, cluster_map=hybrid_cluster_map)
+                == get_sibling_cluster(runner_name_c, cluster_map=hybrid_cluster_map)
+                and (top_p - runner_p) < 0.16
             )
-            close_lexical_tie = same_cluster_tie or (
-                top_lexical_base >= effective_threshold
-                and len(sorted_scores_desc) > 1
-                and relative_margin < 0.24
-                and top_ebm > 0.0
-                and ebm_rel_margin < 0.18
+            top_cluster_c = get_sibling_cluster(top_name_c, cluster_map=hybrid_cluster_map)
+            strong_distinct_secondary = any(
+                n != top_name_c
+                and get_sibling_cluster(n, cluster_map=hybrid_cluster_map) != top_cluster_c
+                and calibrated_probs.get(n, 0.0) >= 0.70
+                and hybrid_ce_logits.get(n, -9.0) >= -0.5
+                for n in active_clause_winners
             )
-            if not close_lexical_tie and (
-                (
-                    ce_top >= 2.2
-                    and (ce_margin >= 1.5 or len(sorted_scores_desc) == 1)
-                    and (top_lexical_base >= 12.0 or ce_top >= 3.5 or (len(sorted_scores_desc) == 1 and top_lexical_base >= 8.0))
-                    and not (bm25_hits.get(top_name_c, 0) <= 1 and top_lexical_base < 12.0 and is_large_catalog)
-                )
-                or (
-                    top_lexical_base >= req_direct_score
-                    and (len(sorted_scores_desc) == 1 or (relative_margin >= req_rel_margin and margin >= req_abs_margin))
-                )
-            ):
-                confidence = "high"
-                confidence_score = round(min(1.0, 0.80 + min(0.20, max(0.0, ce_margin) * 0.05)), 2)
-                dispatch_mode = "direct"
-            elif effective_signal >= effective_threshold:
+            single_composite_dominant = bool(
+                not strong_distinct_secondary
+                and top_p >= 0.91
+                and top_ce_c is not None
+                and top_ce_c >= 0.5
+                and (ce_margin_c is None or ce_margin_c >= 2.2)
+                and top_bm_c >= 14.0
+            )
+            if len(decomposed_clauses) >= 2 and len(active_clause_winners) >= 2 and not single_composite_dominant:
+                # Multi-intent compound prompt: surface all distinct winning specialists via compact shortlist
                 confidence = "medium"
-                confidence_score = round(0.52 + min(0.24, max(0.0, ce_top + 5.0) * 0.03), 2)
+                confidence_score = round(max(0.55, min(0.79, top_p)), 2)
                 dispatch_mode = "shortlist"
+                abstained = False
+                abstention_reason = None
             else:
-                confidence = "low"
-                confidence_score = round(max(0.05, effective_signal / 10.0), 2)
-                dispatch_mode = "abstain" if (not allow_low_confidence and not force_route) else "shortlist"
+                meta_dec = meta_scorer.decide_routing(
+                    top_prob=top_p,
+                    runner_up_prob=runner_p,
+                    top_bm25=top_bm_c,
+                    top_bm25_hits=bm25_hits.get(top_name_c, 0),
+                    top_pos_sim=hybrid_raw_pos_sims.get(top_name_c, 0.0),
+                    top_contrastive=hybrid_dense_sims.get(top_name_c, 0.0),
+                    p_coding=triage_p_coding,
+                    same_cluster_tie=same_cluster_tie,
+                    soft_rescue_candidate=soft_rescue_candidate,
+                    explicit_override=has_explicit_override,
+                    force_route=force_route,
+                    allow_low_confidence=allow_low_confidence,
+                    n_candidates=len(scores),
+                    stage2_logit_margin=ce_margin_c,
+                    stage2_top_logit=top_ce_c,
+                    bm25_threshold=effective_threshold,
+                    max_eligible_bm25=top_ebm,
+                    p_imperative=triage_p_imp,
+                )
+                confidence = meta_dec.confidence
+                confidence_score = meta_dec.confidence_score
+                dispatch_mode = meta_dec.dispatch_mode
+                abstained = meta_dec.abstained
+                abstention_reason = meta_dec.abstention_reason
+                if abstained:
+                    scores = {}
         elif effective_signal >= req_direct_score and (
             len(sorted_scores_desc) == 1
             or (relative_margin >= req_rel_margin and margin >= req_abs_margin)
@@ -1968,32 +2219,97 @@ class SkillResolver:
             confidence = "high"
             confidence_score = round(min(1.0, 0.80 + (relative_margin * 0.20)), 2)
             dispatch_mode = "direct"
+            abstained = False
+            abstention_reason = None
         elif effective_signal >= effective_threshold:
             confidence = "medium"
             confidence_score = round(0.50 + min(0.24, relative_margin * 0.8), 2)
             dispatch_mode = "shortlist"
+            abstained = False
+            abstention_reason = None
         else:
             confidence = "low"
             confidence_score = round(max(0.05, effective_signal / 10.0), 2)
             dispatch_mode = "abstain" if (not allow_low_confidence and not force_route) else "shortlist"
+            abstained = (dispatch_mode == "abstain")
+            abstention_reason = (
+                f"low_confidence (lexical_base {effective_signal:.2f} < {effective_threshold:.2f})"
+                if abstained
+                else None
+            )
+            if abstained:
+                scores = {}
 
-        abstained = False
-        abstention_reason = None
+        if abstained and hybrid_brain_ran:
+            for sk_name, det in list(skill_score_details.items()):
+                raw_bm_val = bm25_scores.get(sk_name, 0.0)
+                if raw_bm_val > 0.0:
+                    sk_meta = self.indexer.get_skill(sk_name)
+                    prio_bonus = (sk_meta.priority / 100.0) if sk_meta is not None else 0.0
+                    capped_lex = round(raw_bm_val + prio_bonus, 2)
+                    if det.base_score > capped_lex:
+                        skill_score_details[sk_name] = SkillScore(
+                            skill_name=det.skill_name,
+                            base_score=capped_lex,
+                            taste_bias=det.taste_bias,
+                            efficacy_bias=det.efficacy_bias,
+                            final_score=min(det.final_score, capped_lex),
+                            selection_source=det.selection_source,
+                            calibrated_prob=det.calibrated_prob,
+                            contrastive_margin=det.contrastive_margin,
+                            cluster_id=det.cluster_id,
+                            stage2_score=det.stage2_score,
+                        )
 
-        # Abstain if lexical confidence is low and not explicitly allowed/forced
-        if confidence == "low" and not allow_low_confidence and not force_route:
-            abstained = True
-            abstention_reason = f"low_confidence (lexical_base {effective_signal:.2f} < {effective_threshold:.2f})"
-            scores = {}
+        # Optional Stage-3 local SLM escalation when explicitly enabled via TAXONOMY_SLM_BACKEND
+        if (
+            not abstained
+            and hybrid_brain_ran
+            and dispatch_mode == "shortlist"
+            and len(scores) >= 2
+            and hasattr(self.semantic_provider, "maybe_break_tie_with_slm")
+        ):
+            slm_cands = [
+                self.indexer.get_skill(n)
+                for n in sorted(scores.keys(), key=lambda x: (-scores[x], x))[:5]
+                if self.indexer.get_skill(n) is not None
+            ]
+            winner_slm = self.semantic_provider.maybe_break_tie_with_slm(effective_prompt, slm_cands)
+            if winner_slm and winner_slm in scores:
+                scores[winner_slm] = round(max(scores.values()) + 2.5, 2)
 
-        # Candidate pruning: score dropoff margin (ISS-05)
+        # Candidate pruning: score dropoff margin (ISS-05) preserving multi-intent clause winners
         if scores:
             prune_floor = max(effective_threshold * 0.75, top_score * self.score_dropoff_ratio)
             scores = {
                 n: s
                 for n, s in scores.items()
-                if s >= prune_floor or n in direct_prefer or _is_explicit_slash_target(n, slash_tokens)
+                if s >= prune_floor
+                or n in direct_prefer
+                or n in active_clause_winners
+                or _is_explicit_slash_target(n, slash_tokens)
             }
+            if scores and hybrid_brain_ran and not has_explicit_override and len(active_clause_winners) < 2 and calibrated_probs:
+                top_cal_prune = max(calibrated_probs.get(n, 0.0) for n in scores)
+                top_bm_prune = max((bm25_scores.get(n, 0.0) for n in scores), default=0.0)
+                top_ce_prune = max(
+                    (hybrid_ce_logits[n] for n in scores if n in hybrid_ce_logits),
+                    default=None,
+                )
+                if top_cal_prune >= 0.80:
+                    bm_floor_prune = max(10.0, top_bm_prune * self.score_dropoff_ratio)
+                    scores = {
+                        n: s
+                        for n, s in scores.items()
+                        if (
+                            calibrated_probs.get(n, 0.0) >= (top_cal_prune - 0.32)
+                            or bm25_scores.get(n, 0.0) >= bm_floor_prune
+                            or (top_ce_prune is not None and hybrid_ce_logits.get(n, -99.0) >= (top_ce_prune - 1.5))
+                            or n in direct_prefer
+                            or n in active_clause_winners
+                            or _is_explicit_slash_target(n, slash_tokens)
+                        )
+                    }
 
         # Deterministic sort: explicit override / slash first, then score descending, then skill name ascending
         sorted_skill_names = sorted(
@@ -2016,6 +2332,8 @@ class SkillResolver:
         active_catalog_size = len([s for s in all_skills if s.status != "deprecated"])
         dynamic_budget = compute_dynamic_budget(active_catalog_size)
         effective_max = self.max_skills if self.max_skills is not None else dynamic_budget
+        if len(decomposed_clauses) >= 2 and len(active_clause_winners) >= 2:
+            effective_max = min(5, max(effective_max, len(active_clause_winners)))
         # Tier 1: single-specialist fast path cap (ISS-13)
         if gate_res.tier == 1:
             effective_max = min(effective_max, 1)
@@ -2522,6 +2840,9 @@ class SkillResolver:
             shadow_mode=shadow_mode,
             shadow_skills=shadow_skills,
             primary_skill=resolved_primary_skill,
+            speech_act=triage_pred.speech_act if triage_pred is not None else None,
+            p_coding=triage_pred.p_coding if triage_pred is not None else None,
+            decomposed_clauses=list(decomposed_clauses),
         )
 
     def redispatch_on_observation(

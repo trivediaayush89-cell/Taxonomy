@@ -462,8 +462,17 @@ def test_issue25_26_adapters_no_shortlist_reads_single_direct_read_diversity_and
     second = indexer.scan()
     assert second["roll-skill"].description == "Rolled back description"
 
-    # Issue 25: _normalize_roots_key(None) returns resolved default + plugin roots
-    assert len(_normalize_roots_key(None)) >= 1
+    # Issue 25: _normalize_roots_key(None) returns resolved default + plugin roots and exclusions hermetically
+    import taxonomy.hook as hook_mod
+    monkeypatch.setattr(
+        hook_mod,
+        "resolve_default_skill_roots",
+        lambda: ([pool_25, idx_dir], {"excluded-demo"}),
+    )
+    roots_key = _normalize_roots_key(None)
+    assert str(pool_25.resolve(strict=False)) in roots_key
+    assert str(idx_dir.resolve(strict=False)) in roots_key
+    assert "__excluded__:excluded-demo" in roots_key
 
 
 def test_issue22_23_24_27_session_closed_loop_daemon_and_fail_open(tmp_path: Path, monkeypatch) -> None:
